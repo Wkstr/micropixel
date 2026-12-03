@@ -1,6 +1,6 @@
 # Seeed reTerminal D1001 (ESP32-P4) overrides, layered after sdkconfig.p4.defaults.
-# Production D1001 units use P4 v3.x and 32 MiB QSPI flash; this profile is
-# fixed to that hardware (400 MHz CPU, 250 MHz PSRAM, partitions.p4.csv).
+# Adapted for pre-v3 ESP32-P4 silicon (rev v1.0) with 32 MiB QSPI flash
+# (360 MHz CPU, 200 MHz PSRAM, partitions.p4.csv).
 # CONFIG_MICROPIXEL_BOARD_METALIO_CLAW4 is not set
 CONFIG_MICROPIXEL_BOARD_RETERMINAL_D1001=y
 
@@ -10,19 +10,17 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.p4.csv"
 CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH=y
 
-# 32 MiB hex PSRAM at 250 MHz; the vendor demo uses the same mode.
+# 32 MiB hex PSRAM at 200 MHz on pre-v3 ESP32-P4 silicon.
 CONFIG_SPIRAM_MODE_HEX=y
 
-# The base P4 defaults target pre-v3 silicon. D1001 production is v3.x, so the
-# revision, CPU clock and PSRAM speed are restated here; the negative
-# assignments are intentional overrides of sdkconfig.p4.defaults.
-# CONFIG_ESP32P4_SELECTS_REV_LESS_V3 is not set
-# CONFIG_ESP32P4_REV_MIN_100 is not set
-CONFIG_ESP32P4_REV_MIN_300=y
-# CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360 is not set
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y
-# CONFIG_SPIRAM_SPEED_200M is not set
-CONFIG_SPIRAM_SPEED_250M=y
+# Target pre-v3 ESP32-P4 silicon (rev v1.0): 360 MHz CPU and 200 MHz PSRAM.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+CONFIG_ESP32P4_REV_MIN_100=y
+# CONFIG_ESP32P4_REV_MIN_300 is not set
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360=y
+# CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400 is not set
+CONFIG_SPIRAM_SPEED_200M=y
+# CONFIG_SPIRAM_SPEED_250M is not set
 
 # The panel consumes RGB565 over MIPI-DSI. The inherited RGB888 selection and
 # its 48-byte stride alignment do not fit an 800 px RGB565 row (1600 bytes is
