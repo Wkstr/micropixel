@@ -1643,6 +1643,29 @@ def _guest_file_identity(path: Path) -> dict[str, Any]:
     return {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
+_COMPILER_FLAG_SUPPORT_CACHE: dict[tuple[str, str, str], bool] = {}
+
+
+def _compiler_supports_flag(compiler: str, target: str, flag: str) -> bool:
+    key = (compiler, target, flag)
+    cached = _COMPILER_FLAG_SUPPORT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        probe = subprocess.run(
+            [compiler, f"--target={target}", flag, "-x", "c++", "-fsyntax-only", "-"],
+            input="",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        supported = probe.returncode == 0
+    except OSError:
+        supported = False
+    _COMPILER_FLAG_SUPPORT_CACHE[key] = supported
+    return supported
+
+
 def _compile_guest_objects(
     command: list[str], sources: list[Path], output_dir: Path, force: bool,
 ) -> tuple[list[Path], list[Path]]:
@@ -1822,6 +1845,14 @@ def _run_build_sources(args: argparse.Namespace) -> None:
     wasm_output = output_dir / f"{name}.wasm"
     aot_output = output_dir / f"{name}.aot"
 
+    # WASI-SDK 33 / LLVM 22 enables +call-indirect-overlong by default even under
+    # -mno-reference-types, which encodes call_indirect table indices as 5-byte
+    # LEB128 and causes WAMR 2.4.3 wamrc --disable-ref-types to reject the module.
+    extra_wasm_compat_flags = (
+        ["-mno-call-indirect-overlong"]
+        if _compiler_supports_flag(wasi_clangxx, target, "-mno-call-indirect-overlong")
+        else []
+    )
     compile_command = [
         wasi_clangxx,
         f"--target={target}",
@@ -1829,6 +1860,7 @@ def _run_build_sources(args: argparse.Namespace) -> None:
         "-ffreestanding",
         *thread_compile_flags,
         "-mno-reference-types",
+        *extra_wasm_compat_flags,
         *compile_flags,
         "-fno-exceptions",
         "-fno-rtti",
