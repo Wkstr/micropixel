@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MicroPixel Graphics 渲染链路 · Architecture</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&family=Noto+Sans+KR:wght@400;500;600&family=Noto+Serif+KR:wght@400&family=Noto+Sans+TC:wght@400;500;600&family=Noto+Serif+TC:wght@400&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #f5f5f5;
+      --color-ink:     #2d3142;
+      --color-muted:   #4f5d75;
+      --color-accent:  #bf4520;
+      --font-sans:     'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', 'Noto Serif SC', 'Noto Serif CJK SC', 'Noto Serif TC', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2.5rem 2rem;
+    }
+
+    .frame { max-width: 1280px; width: 100%; min-width: 0; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+      color: var(--color-ink);
+      margin-bottom: 0.75rem;
+    }
+
+    svg { width: 100%; min-width: 1280px; display: block; }
+
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Architecture · MicroPixel Graphics Pipeline</p>
+    <h1>MicroPixel Graphics 渲染链路：双模型合成与扫描输出仲裁</h1>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="micropixel-graphics-pipeline-title micropixel-graphics-pipeline-desc">
+        <title id="micropixel-graphics-pipeline-title">MicroPixel Graphics 渲染链路</title>
+        <desc id="micropixel-graphics-pipeline-desc">展示 MicroPixel 图形系统如何将 Scene 净差量与 DirectSurface 光栅记录合成为 App Surface 多缓冲，并经由扫描输出仲裁器在直接扫描输出与 LVGL 系统合成之间切换呈现至面板。</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/>
+          </marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#bf4520"/>
+          </marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/>
+          </marker>
+        </defs>
+
+        <!-- Clean paper background -->
+        <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+        <!-- Zones (drawn before arrows and nodes) -->
+        <!-- Zone 1: Host Render & Composite -->
+        <rect x="296" y="44" width="452" height="500" rx="8"
+              fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+        <rect x="312" y="48" width="120" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="372" y="57" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.14em">HOST COMPOSITE</text>
+
+        <!-- Zone 2: Presentation & Panel -->
+        <rect x="1048" y="44" width="192" height="500" rx="8"
+              fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+        <rect x="1064" y="48" width="108" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="1118" y="57" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.14em">PRESENTATION</text>
+
+        <!-- Connectors (drawn before nodes, all orthogonal, zero crossings) -->
+        <!-- 1. Scene Tree -> Scene Incremental Compositor -->
+        <line x1="204" y1="128" x2="316" y2="128" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 2. DirectSurface -> Host Raster Kernel (link blue) -->
+        <line x1="204" y1="472" x2="316" y2="472" stroke="#2e5aa8" stroke-width="1.4" marker-end="url(#arrow-link)"/>
+
+        <!-- 3. Scene Compositor -> App Surface (L-elbow right-down) -->
+        <path d="M 492,128 H 636 Q 644,128 644,136 V 256"
+              fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 4. Host Raster Kernel -> App Surface (L-elbow right-up) -->
+        <path d="M 492,472 H 636 Q 644,472 644,464 V 344"
+              fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 5. App Surface -> Scanout Arbiter (mailbox handoff, link blue) -->
+        <line x1="728" y1="300" x2="824" y2="300" stroke="#2e5aa8" stroke-width="1.4" marker-end="url(#arrow-link)"/>
+
+        <!-- 6. Scanout Arbiter -> Direct Presenter (UI hidden fast path, link blue L-elbow) -->
+        <path d="M 904,256 V 136 Q 904,128 912,128 H 1064"
+              fill="none" stroke="#2e5aa8" stroke-width="1.4" marker-end="url(#arrow-link)"/>
+
+        <!-- 7. Scanout Arbiter -> LVGL System Compositor (UI visible fallback, dashed L-elbow) -->
+        <path d="M 904,344 V 464 Q 904,472 912,472 H 1064"
+              fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+        <!-- 8. Direct Presenter -> Display Panel (link blue down) -->
+        <line x1="1144" y1="172" x2="1144" y2="256" stroke="#2e5aa8" stroke-width="1.4" marker-end="url(#arrow-link)"/>
+
+        <!-- 9. LVGL System Compositor -> Display Panel (up) -->
+        <line x1="1144" y1="428" x2="1144" y2="344" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- Arrow labels (opaque paper mask, 8px gap off stroke, clear of all nodes) -->
+        <rect x="222" y="108" width="76" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="260" y="117" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">SCENE PATCH</text>
+
+        <rect x="230" y="452" width="60" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="260" y="461" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">DRAWLIST</text>
+
+        <rect x="526" y="108" width="76" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="564" y="117" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">DIRTY RECTS</text>
+
+        <rect x="526" y="452" width="76" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="564" y="461" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">DMA2D / CPU</text>
+
+        <rect x="746" y="280" width="60" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="776" y="289" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">MAILBOX</text>
+
+        <rect x="954" y="108" width="68" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="988" y="117" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">UI HIDDEN</text>
+
+        <rect x="952" y="452" width="72" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="988" y="461" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">UI VISIBLE</text>
+
+        <rect x="1152" y="208" width="72" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="1188" y="217" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">FLIP / BLIT</text>
+
+        <rect x="1152" y="380" width="76" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="1190" y="389" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">LV_REFR_NOW</text>
+
+        <!-- Editorial annotation callouts (in open margins) -->
+        <!-- Top-center open band between Zone 1 and Zone 2 -->
+        <text x="896" y="64" fill="#2d3142" font-size="14" font-style="italic"
+              font-family="'Instrument Serif', 'Noto Serif', 'Noto Serif SC', 'Noto Serif CJK SC', serif"
+              text-anchor="middle">系统 UI 隐藏时绕过 LVGL 重复合成</text>
+        <text x="896" y="86" fill="#4f5d75" font-size="14" font-style="italic"
+              font-family="'Instrument Serif', 'Noto Serif', 'Noto Serif SC', 'Noto Serif CJK SC', serif"
+              text-anchor="middle">交接必做全帧同步与历史 damage 追平</text>
+        <path d="M 864,98 Q 848,172 864,248" fill="none"
+              stroke="rgba(45,49,66,0.40)" stroke-width="1" stroke-dasharray="4,3"/>
+        <circle cx="864" cy="248" r="2.2" fill="#2d3142"/>
+
+        <!-- Left open band between Guest models -->
+        <text x="40" y="294" fill="#2d3142" font-size="14" font-style="italic"
+              font-family="'Instrument Serif', 'Noto Serif', 'Noto Serif SC', 'Noto Serif CJK SC', serif"
+              text-anchor="start">连续不透明整块攒批走 DMA2D</text>
+        <text x="40" y="316" fill="#4f5d75" font-size="14" font-style="italic"
+              font-family="'Instrument Serif', 'Noto Serif', 'Noto Serif SC', 'Noto Serif CJK SC', serif"
+              text-anchor="start">半透明行暂存 SRAM · opaque_spans 剪枝</text>
+        <path d="M 200,332 Q 252,388 308,440" fill="none"
+              stroke="rgba(45,49,66,0.40)" stroke-width="1" stroke-dasharray="4,3"/>
+        <circle cx="308" cy="440" r="2.2" fill="#2d3142"/>
+
+        <!-- Nodes (drawn after arrows) -->
+
+        <!-- Node 1: Scene Object Tree (input) -->
+        <rect x="40" y="84" width="164" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="40" y="84" width="164" height="88" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+        <rect x="48" y="92" width="40" height="12" rx="2" fill="transparent" stroke="rgba(90,101,128,0.40)" stroke-width="0.8"/>
+        <text x="68" y="101" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">GUEST</text>
+        <text x="122" y="132" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">Scene 对象树</text>
+        <text x="122" y="152" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">net patch · keyframe</text>
+
+        <!-- Node 2: DirectSurface (input) -->
+        <rect x="40" y="428" width="164" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="40" y="428" width="164" height="88" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+        <rect x="48" y="436" width="40" height="12" rx="2" fill="transparent" stroke="rgba(90,101,128,0.40)" stroke-width="0.8"/>
+        <text x="68" y="445" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">GUEST</text>
+        <text x="122" y="476" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">DirectSurface 光栅</text>
+        <text x="122" y="496" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">DrawList · Guest buf</text>
+
+        <!-- Node 3: Scene Incremental Compositor (backend) -->
+        <rect x="316" y="84" width="176" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="316" y="84" width="176" height="88" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="324" y="92" width="40" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="344" y="101" fill="#2d3142" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">SCENE</text>
+        <text x="404" y="132" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">Scene 增量合成</text>
+        <text x="404" y="152" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">normalize · layer cache</text>
+
+        <!-- Node 4: Host Raster Kernel (focal #1) -->
+        <rect x="316" y="428" width="176" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="316" y="428" width="176" height="88" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+        <rect x="324" y="436" width="44" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
+        <text x="346" y="445" fill="#bf4520" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">KERNEL</text>
+        <text x="404" y="476" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">Host 光栅内核</text>
+        <text x="404" y="496" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">CopyOpaque · DMA2D · PPA</text>
+
+        <!-- Node 5: App Surface Multi-buffer (store) -->
+        <rect x="560" y="256" width="168" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="560" y="256" width="168" height="88" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <rect x="568" y="264" width="44" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+        <text x="590" y="273" fill="#4f5d75" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">BUFFER</text>
+        <text x="644" y="304" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">App Surface 多缓冲</text>
+        <text x="644" y="324" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">mailbox · stage pool</text>
+
+        <!-- Node 6: Scanout Arbiter (focal #2) -->
+        <rect x="824" y="256" width="160" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="824" y="256" width="160" height="88" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+        <rect x="832" y="264" width="48" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
+        <text x="856" y="273" fill="#bf4520" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">ARBITER</text>
+        <text x="904" y="304" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">扫描输出仲裁器</text>
+        <text x="904" y="324" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">ScanoutArbiter · sync</text>
+
+        <!-- Node 7: Direct Presenter (backend) -->
+        <rect x="1064" y="84" width="160" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="1064" y="84" width="160" height="88" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="1072" y="92" width="48" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="1096" y="101" fill="#2d3142" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">SCANOUT</text>
+        <text x="1144" y="132" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">Direct Presenter</text>
+        <text x="1144" y="152" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">P4 DPI · S31 QSPI</text>
+
+        <!-- Node 8: Display Panel (external) -->
+        <rect x="1064" y="256" width="160" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="1064" y="256" width="160" height="88" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+        <rect x="1072" y="264" width="40" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.22)" stroke-width="0.8"/>
+        <text x="1092" y="273" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">PANEL</text>
+        <text x="1144" y="304" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">显示面板</text>
+        <text x="1144" y="324" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">DSI 56Hz · QSPI · SPI</text>
+
+        <!-- Node 9: LVGL System Compositor (backend) -->
+        <rect x="1064" y="428" width="160" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="1064" y="428" width="160" height="88" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="1072" y="436" width="36" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="1090" y="445" fill="#2d3142" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">LVGL</text>
+        <text x="1144" y="476" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">LVGL 系统合成</text>
+        <text x="1144" y="496" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">App Hall · S3 fallback</text>
+
+        <!-- Legend strip -->
+        <line x1="40" y1="608" x2="1240" y2="608" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+        <text x="40" y="628" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              letter-spacing="0.18em">LEGEND</text>
+
+        <rect x="40" y="648" width="14" height="10" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+        <text x="62" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">热路径内核 / 仲裁</text>
+
+        <rect x="196" y="648" width="14" height="10" rx="2" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="218" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">合成与呈现组件</text>
+
+        <rect x="340" y="648" width="14" height="10" rx="2" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="362" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">共享帧缓冲池</text>
+
+        <rect x="472" y="648" width="14" height="10" rx="2" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+        <text x="494" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">Guest 模型</text>
+
+        <rect x="592" y="648" width="14" height="10" rx="2" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+        <text x="614" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">显示硬件</text>
+
+        <line x1="696" y1="653" x2="724" y2="653" stroke="#2e5aa8" stroke-width="1.4" marker-end="url(#arrow-link)"/>
+        <text x="732" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">直扫高速通路</text>
+
+        <line x1="848" y1="653" x2="876" y2="653" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <text x="884" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">合成与提交</text>
+
+        <line x1="992" y1="653" x2="1020" y2="653" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text x="1028" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">系统 UI 退回路径</text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>

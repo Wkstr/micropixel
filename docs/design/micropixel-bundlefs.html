@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MicroPixel BundleFS 存储结构 · Architecture</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&family=Noto+Sans+KR:wght@400;500;600&family=Noto+Serif+KR:wght@400&family=Noto+Sans+TC:wght@400;500;600&family=Noto+Serif+TC:wght@400&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #f5f5f5;
+      --color-ink:     #2d3142;
+      --color-muted:   #4f5d75;
+      --color-accent:  #bf4520;
+      --font-sans:     'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', 'Noto Serif SC', 'Noto Serif CJK SC', 'Noto Serif TC', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2.5rem 2rem;
+    }
+
+    .frame { max-width: 1280px; width: 100%; min-width: 0; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+      color: var(--color-ink);
+      margin-bottom: 0.75rem;
+    }
+
+    svg { width: 100%; min-width: 1280px; display: block; }
+
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Architecture · BundleFS v3 Storage &amp; CoW Commit</p>
+    <h1>MicroPixel BundleFS 存储结构：4-Bank 环形提交与介质解耦</h1>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="micropixel-bundlefs-title micropixel-bundlefs-desc">
+        <title id="micropixel-bundlefs-title">MicroPixel BundleFS 存储结构</title>
+        <desc id="micropixel-bundlefs-desc">展示 MicroPixel BundleFS v3 如何通过 BundleSource 隔离只读访问、通过 AppStore 与 4-Bank 环形 Catalog 实现写时复制与掉电恢复，并借由 BlockStorage 契约适配 NOR 与 SPI NAND 介质。</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/>
+          </marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#bf4520"/>
+          </marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/>
+          </marker>
+        </defs>
+
+        <!-- Clean paper background -->
+        <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+        <!-- Zones (drawn before arrows and nodes) -->
+        <!-- Zone 1: BundleFS v3 On-Media Structure -->
+        <rect x="528" y="64" width="216" height="432" rx="8"
+              fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+        <rect x="544" y="68" width="96" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="592" y="77" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.14em">BUNDLEFS V3</text>
+
+        <!-- Zone 2: Platform Media Adapters -->
+        <rect x="1048" y="64" width="192" height="432" rx="8"
+              fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+        <rect x="1064" y="68" width="120" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="1124" y="77" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.14em">MEDIA ADAPTERS</text>
+
+        <!-- Connectors (drawn before nodes, all orthogonal, zero crossings) -->
+        <!-- 1. Readers -> BundleSource -->
+        <line x1="200" y1="148" x2="280" y2="148" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 2. BundleSource -> Discrete Data Blocks (link blue) -->
+        <line x1="456" y1="148" x2="544" y2="148" stroke="#2e5aa8" stroke-width="1.4" marker-end="url(#arrow-link)"/>
+
+        <!-- 3. Stream Installers -> AppStore Coordinator -->
+        <line x1="200" y1="428" x2="280" y2="428" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 4. AppStore Coordinator -> 4-Bank Catalog Ring (link blue) -->
+        <line x1="456" y1="428" x2="544" y2="428" stroke="#2e5aa8" stroke-width="1.4" marker-end="url(#arrow-link)"/>
+
+        <!-- 5. 4-Bank Catalog Ring -> Discrete Data Blocks (block map reference, dashed up) -->
+        <line x1="636" y1="384" x2="636" y2="192" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+        <!-- 6. Discrete Data Blocks -> BlockStorage -->
+        <line x1="728" y1="148" x2="832" y2="148" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 7. 4-Bank Catalog Ring -> BlockStorage -->
+        <line x1="728" y1="428" x2="832" y2="428" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 8. NOR Partition Adapter -> BlockStorage (dependency inversion left, link blue) -->
+        <line x1="1064" y1="148" x2="976" y2="148" stroke="#2e5aa8" stroke-width="1.4" marker-end="url(#arrow-link)"/>
+
+        <!-- 9. SPI NAND Adapter -> BlockStorage (dependency inversion left, link blue) -->
+        <line x1="1064" y1="428" x2="976" y2="428" stroke="#2e5aa8" stroke-width="1.4" marker-end="url(#arrow-link)"/>
+
+        <!-- Arrow labels (opaque paper mask, 8px gap off stroke, clear of all nodes) -->
+        <rect x="210" y="128" width="60" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="240" y="137" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">OPEN / READ</text>
+
+        <rect x="468" y="128" width="64" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="500" y="137" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">MAP / COPY</text>
+
+        <rect x="208" y="408" width="64" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="240" y="417" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">MAILBOX 16K</text>
+
+        <rect x="464" y="408" width="72" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="500" y="417" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">COW REPLACE</text>
+
+        <rect x="644" y="282" width="68" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="678" y="291" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">BLOCK MAP</text>
+
+        <rect x="742" y="128" width="76" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="780" y="137" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">READ / PROG</text>
+
+        <rect x="738" y="408" width="84" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="780" y="417" fill="#5a6580" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">COMMIT / SYNC</text>
+
+        <rect x="986" y="128" width="68" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="1020" y="137" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">MMAP / NOR</text>
+
+        <rect x="986" y="408" width="68" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="1020" y="417" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.06em">FTL / SYNC</text>
+
+        <!-- Editorial annotation callouts (in open margins) -->
+        <!-- Left-middle open band between Read rail and Write rail -->
+        <text x="40" y="284" fill="#2d3142" font-size="14" font-style="italic"
+              font-family="'Instrument Serif', 'Noto Serif', 'Noto Serif SC', 'Noto Serif CJK SC', serif"
+              text-anchor="start">NOR 整文件 mmap 共享窗口 · NAND 按段读入 PSRAM</text>
+        <text x="40" y="306" fill="#4f5d75" font-size="14" font-style="italic"
+              font-family="'Instrument Serif', 'Noto Serif', 'Noto Serif SC', 'Noto Serif CJK SC', serif"
+              text-anchor="start">活跃映射租约保护物理块，替换期间旧资源仍可读</text>
+        <path d="M 336,264 Q 368,236 368,200" fill="none"
+              stroke="rgba(45,49,66,0.40)" stroke-width="1" stroke-dasharray="4,3"/>
+        <circle cx="368" cy="200" r="2.2" fill="#2d3142"/>
+
+        <!-- Bottom margin below BundleFS & BlockStorage -->
+        <text x="1240" y="544" fill="#2d3142" font-size="14" font-style="italic"
+              font-family="'Instrument Serif', 'Noto Serif', 'Noto Serif SC', 'Noto Serif CJK SC', serif"
+              text-anchor="end">4-Bank 环形提交：写块校验 → commit_marker + Sync()，掉电回退上代</text>
+        <text x="1240" y="566" fill="#4f5d75" font-size="14" font-style="italic"
+              font-family="'Instrument Serif', 'Noto Serif', 'Noto Serif SC', 'Noto Serif CJK SC', serif"
+              text-anchor="end">Catalog 独立位于 app_store · 擦除 NVS / runtime_nvs 不影响已装应用</text>
+        <path d="M 736,544 Q 664,544 636,480" fill="none"
+              stroke="rgba(45,49,66,0.40)" stroke-width="1" stroke-dasharray="4,3"/>
+        <circle cx="636" cy="480" r="2.2" fill="#2d3142"/>
+
+        <!-- Nodes (drawn after arrows) -->
+
+        <!-- Node 1: Read Consumers (input) -->
+        <rect x="40" y="104" width="160" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="40" y="104" width="160" height="88" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+        <rect x="48" y="112" width="44" height="12" rx="2" fill="transparent" stroke="rgba(90,101,128,0.40)" stroke-width="0.8"/>
+        <text x="70" y="121" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">READER</text>
+        <text x="120" y="152" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">上层读取方</text>
+        <text x="120" y="172" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">AOT · Hall · Resources</text>
+
+        <!-- Node 2: Streaming Installers (input) -->
+        <rect x="40" y="384" width="160" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="40" y="384" width="160" height="88" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+        <rect x="48" y="392" width="44" height="12" rx="2" fill="transparent" stroke="rgba(90,101,128,0.40)" stroke-width="0.8"/>
+        <text x="70" y="401" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">STREAM</text>
+        <text x="120" y="432" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">流式安装源</text>
+        <text x="120" y="452" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">USB 3K · Net 16K</text>
+
+        <!-- Node 3: BundleSource Contract (backend) -->
+        <rect x="280" y="104" width="176" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="280" y="104" width="176" height="88" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="288" y="112" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="304" y="121" fill="#2d3142" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">POD</text>
+        <text x="368" y="152" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">BundleSource 契约</text>
+        <text x="368" y="172" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">size · read · opt map</text>
+
+        <!-- Node 4: AppStore Coordinator (backend) -->
+        <rect x="280" y="384" width="176" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="280" y="384" width="176" height="88" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="288" y="392" width="40" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="308" y="401" fill="#2d3142" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">STORE</text>
+        <text x="368" y="432" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">AppStore 协调器</text>
+        <text x="368" y="452" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">Sys+Ext · CoW Merge</text>
+
+        <!-- Node 5: Discrete Data Blocks (store) -->
+        <rect x="544" y="104" width="184" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="544" y="104" width="184" height="88" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <rect x="552" y="112" width="44" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+        <text x="574" y="121" fill="#4f5d75" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">BLOCKS</text>
+        <text x="636" y="152" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">离散数据块区</text>
+        <text x="636" y="172" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">CoW · 64K NOR / 4K NAND</text>
+
+        <!-- Node 6: 4-Bank Catalog Ring (focal #1) -->
+        <rect x="544" y="384" width="184" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="544" y="384" width="184" height="88" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+        <rect x="552" y="392" width="48" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
+        <text x="576" y="401" fill="#bf4520" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">CATALOG</text>
+        <text x="636" y="432" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">Catalog 4-Bank 环</text>
+        <text x="636" y="452" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">64B hdr · 50 entries · CRC</text>
+
+        <!-- Node 7: device::BlockStorage (focal #2, tall storage contract pillar) -->
+        <rect x="832" y="104" width="144" height="368" rx="6" fill="#f5f5f5"/>
+        <rect x="832" y="104" width="144" height="368" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+        <rect x="840" y="112" width="56" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
+        <text x="868" y="121" fill="#bf4520" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">CONTRACT</text>
+
+        <text x="904" y="156" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">Map / Unmap · Read</text>
+        <line x1="848" y1="204" x2="960" y2="204" stroke="rgba(191,69,32,0.20)" stroke-width="0.8"/>
+
+        <text x="904" y="280" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">BlockStorage 契约</text>
+        <text x="904" y="302" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">Read · Program</text>
+        <text x="904" y="318" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">Erase · Geometry</text>
+        <line x1="848" y1="372" x2="960" y2="372" stroke="rgba(191,69,32,0.20)" stroke-width="0.8"/>
+
+        <text x="904" y="432" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">Commit · Sync()</text>
+
+        <!-- Node 8: NOR Partition Adapter (backend) -->
+        <rect x="1064" y="104" width="160" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="1064" y="104" width="160" height="88" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="1072" y="112" width="36" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="1090" y="121" fill="#2d3142" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">MMAP</text>
+        <text x="1144" y="152" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">NOR 分区适配器</text>
+        <text x="1144" y="172" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">24/8 MiB · 64K · mmap</text>
+
+        <!-- Node 9: SPI NAND Adapter (backend) -->
+        <rect x="1064" y="384" width="160" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="1064" y="384" width="160" height="88" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="1072" y="392" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="1088" y="401" fill="#2d3142" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.08em">FTL</text>
+        <text x="1144" y="432" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif"
+              text-anchor="middle">SPI NAND 适配器</text>
+        <text x="1144" y="452" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle">128 MiB · dhara · 4K</text>
+
+        <!-- Legend strip -->
+        <line x1="40" y1="608" x2="1240" y2="608" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+        <text x="40" y="628" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace"
+              letter-spacing="0.18em">LEGEND</text>
+
+        <rect x="40" y="648" width="14" height="10" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+        <text x="62" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">事务核心 / 存储契约</text>
+
+        <rect x="212" y="648" width="14" height="10" rx="2" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="234" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">协调器 / 介质适配</text>
+
+        <rect x="376" y="648" width="14" height="10" rx="2" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="398" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">不可变数据块区</text>
+
+        <rect x="524" y="648" width="14" height="10" rx="2" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+        <text x="546" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">上层读取 / 安装源</text>
+
+        <line x1="688" y1="653" x2="716" y2="653" stroke="#2e5aa8" stroke-width="1.4" marker-end="url(#arrow-link)"/>
+        <text x="724" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">契约注入 / 事务路径</text>
+
+        <line x1="888" y1="653" x2="916" y2="653" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <text x="924" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">读写与刷盘</text>
+
+        <line x1="1032" y1="653" x2="1060" y2="653" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text x="1068" y="657" fill="#4f5d75" font-size="12" font-weight="500"
+              font-family="'Geist', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">逻辑块号表映射</text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>
