@@ -11,7 +11,7 @@ menu "WAMR application quotas"
 
     config MICROPIXEL_GUEST_LINEAR_MEMORY_MAX_PAGES
         int "Maximum Wasm linear-memory pages per Guest"
-        range 2 128
+        range 2 384
         default 128
         help
             Hard Host ceiling for the active Guest's Wasm linear memory. Each

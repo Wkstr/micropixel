@@ -24,7 +24,7 @@ namespace {
 
 constexpr char kTag[] = "local_control";
 constexpr std::string_view kPrefix = "MPX1 ";
-constexpr size_t kMaximumPackageBytes = 8U * 1024U * 1024U;
+constexpr size_t kMaximumPackageBytes = 20U * 1024U * 1024U;
 constexpr size_t kMaximumChunkBytes = 3072U;
 constexpr TickType_t kInstallTimeout = pdMS_TO_TICKS(120U * 1000U);
 constexpr uint64_t kInstallTimeoutUs = 120ULL * 1000ULL * 1000ULL;
@@ -960,7 +960,7 @@ void LocalControlAgent::HandleCommand(const char* command) {
         return;
     }
     if (operation == "HELLO" && TrimLeft(remaining).empty()) {
-        (void)QueueResponse(request_id, "OK", "HELLO 1 3072 8388608");
+        (void)QueueResponse(request_id, "OK", "HELLO 1 3072 20971520");
     } else if (operation == "APP_LIST") {
         HandleAppList(request_id, remaining);
     } else if (operation == "APP_LAST_ERROR") {

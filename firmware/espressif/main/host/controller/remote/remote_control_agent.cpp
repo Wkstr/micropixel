@@ -65,7 +65,7 @@ constexpr size_t kMaxEventBodyBytes = 64U * 1024U;
 // cJSON_PrintPreallocated() documents a five-byte safety margin beyond the
 // rendered JSON length.
 constexpr size_t kJsonPrintBufferBytes = kMaxEventBodyBytes + 5U;
-constexpr size_t kMaxPackageBytes = 8U * 1024U * 1024U;
+constexpr size_t kMaxPackageBytes = 20U * 1024U * 1024U;
 constexpr size_t kMaxFirmwareBytes = 0x380000U;
 constexpr uint32_t kPackageDownloadTimeoutMs = 60000U;
 constexpr uint32_t kDefaultCommandTimeoutMs = 60000U;

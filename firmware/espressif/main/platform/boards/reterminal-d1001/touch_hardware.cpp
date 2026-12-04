@@ -5,6 +5,8 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_touch_gsl3670.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "platform/boards/reterminal-d1001/board_config.hpp"
 #include "platform/boards/reterminal-d1001/board_hardware.hpp"
 #include "platform/boards/reterminal-d1001/d1001_state.hpp"
@@ -67,9 +69,25 @@ esp_err_t InitializeTouchHardware(D1001State& state, BoardHardware& hardware) {
     touch_config.flags.swap_xy = 0;
     touch_config.flags.mirror_x = 1;
     touch_config.flags.mirror_y = 1;
-    ESP_RETURN_ON_ERROR(esp_lcd_touch_new_i2c_gsl3670(state.touch_io, &touch_config, &state.touch), kTag,
-                        "create GSL3670 touch controller failed");
-    return ESP_OK;
+    // Retry GSL3670 creation once after a clean expander reset: ROM UART0 logs
+    // share GPIO37/38 at early boot and can glitch the first I2C probe after flash.
+    esp_err_t status = ESP_FAIL;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0) {
+            ESP_LOGW(kTag, "GSL3670 init attempt %d failed (%s); pulsing reset and retrying", attempt,
+                     esp_err_to_name(status));
+            (void)hardware.SetTouchReset(true);
+            vTaskDelay(pdMS_TO_TICKS(30));
+            (void)hardware.SetTouchReset(false);
+            vTaskDelay(pdMS_TO_TICKS(80));
+        }
+        status = esp_lcd_touch_new_i2c_gsl3670(state.touch_io, &touch_config, &state.touch);
+        if (status == ESP_OK) {
+            return ESP_OK;
+        }
+    }
+    ESP_LOGE(kTag, "create GSL3670 touch controller failed after retries: %s", esp_err_to_name(status));
+    return status;
 }
 
 }  // namespace micropixel::platform::reterminal_d1001

@@ -34,7 +34,7 @@ BUNDLE_HEADER_SIZE = 128
 BUNDLE_ALIGNMENT = 64 * 1024
 BUNDLE_HEADER = struct.Struct("<8sIIII64sIIIIIIIIII")
 BUNDLE_SECTION = struct.Struct("<IIIIIIIIIIII")
-GUEST_LINEAR_MEMORY_ABSOLUTE_MAX_BYTES = 16 * 1024 * 1024
+GUEST_LINEAR_MEMORY_ABSOLUTE_MAX_BYTES = 24 * 1024 * 1024
 AOT_TARGET_FLAGS = {
     "riscv32-ilp32f": (
         "--target=riscv32",
@@ -1481,7 +1481,7 @@ def run_publish(args: argparse.Namespace) -> None:
                 metadata = json.loads(data[section[2]:section[2] + section[3]])
         if aot_count != (0 if component else 1) or metadata is None or metadata.get("version") != app_version or metadata.get("requirements") != project.value.get("requirements"):
             raise CliError("Bundle publication metadata does not match app.json; rebuild with --force")
-        if len(data) > 8 * 1024 * 1024:
+        if len(data) > 20 * 1024 * 1024:
             raise CliError("Public App Bundles must not exceed 8 MiB")
         summary = {"target": target, "appId": info["appId"], "version": app_version, "sha256": hashlib.sha256(data).hexdigest(), "sizeBytes": len(data), "packageType": project.package_type, "requirements": metadata.get("requirements"), "testedDevices": args.tested_device, "releaseNotes": notes}
         publications.append((summary, data))

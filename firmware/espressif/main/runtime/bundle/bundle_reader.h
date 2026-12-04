@@ -25,6 +25,7 @@ extern "C" {
 typedef struct {
     const uint8_t* payload;
     uint32_t payload_size;
+    bool payload_is_mapped;
     micropixel_bundle_source_t source;
     micropixel_bundle_mapping_t bundle_mapping;
     const micropixel_bundle_section_t* sections;

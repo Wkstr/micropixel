@@ -1174,10 +1174,20 @@ bool micropixel_validate_app_package(const micropixel_bundle_source_t* source,
     }
     free(chunk);
     if (valid) {
-        /* The same copy launch performs; an AOT that cannot be staged cannot run either. */
-        uint8_t* payload = copy_aot_payload(source, &sections[aot_index]);
-        valid = payload != NULL;
-        free(payload);
+        /* Prefer zero-copy Flash mapping when validating large AOT bundles so we don't require 15+ MiB PSRAM. */
+        micropixel_bundle_mapping_t map = {0};
+        if (micropixel_bundle_source_map(source, sections[aot_index].offset, sections[aot_index].size, &map) &&
+            map.data != NULL) {
+            if (wasm_runtime_is_xip_file(map.data, sections[aot_index].size)) {
+                ESP_LOGE(TAG, "AOT section is an XIP image; only relocatable AOT is accepted");
+                valid = false;
+            }
+            micropixel_bundle_mapping_release(&map);
+        } else {
+            uint8_t* payload = copy_aot_payload(source, &sections[aot_index]);
+            valid = payload != NULL;
+            free(payload);
+        }
     }
     free(sections);
     if (!valid) {
@@ -1273,27 +1283,55 @@ bool micropixel_open_aot_package(const micropixel_bundle_source_t* source, micro
         free(sections);
         return false;
     }
-    uint8_t* payload = copy_aot_payload(source, &sections[aot_index]);
-    if (payload == NULL) {
-        free(sections);
-        return false;
+    // Keep the whole-file lease alive for zero-copy AOT and transient texture loads.
+    // A failed whole-file attempt falls back to PSRAM copy mode for this package lifetime.
+    if (!micropixel_bundle_source_map(source, 0U, header.bundle_size, &package_out->bundle_mapping)) {
+        memset(&package_out->bundle_mapping, 0, sizeof(package_out->bundle_mapping));
+    }
+
+    const uint8_t* payload = NULL;
+    bool payload_is_mapped = false;
+    if (package_out->bundle_mapping.data != NULL &&
+        sections[aot_index].offset <= package_out->bundle_mapping.size &&
+        sections[aot_index].size <= package_out->bundle_mapping.size - sections[aot_index].offset) {
+        const uint8_t* mapped_aot = package_out->bundle_mapping.data + sections[aot_index].offset;
+        const uint32_t actual_hash = fnv1a32(mapped_aot, sections[aot_index].size);
+        if (actual_hash != sections[aot_index].hash) {
+            ESP_LOGE(TAG, "AOT section hash mismatch: expected=%08" PRIx32 " actual=%08" PRIx32,
+                     sections[aot_index].hash, actual_hash);
+            micropixel_bundle_mapping_release(&package_out->bundle_mapping);
+            free(sections);
+            return false;
+        }
+        if (wasm_runtime_is_xip_file(mapped_aot, sections[aot_index].size)) {
+            ESP_LOGE(TAG, "AOT section is an XIP image; only relocatable AOT is accepted");
+            micropixel_bundle_mapping_release(&package_out->bundle_mapping);
+            free(sections);
+            return false;
+        }
+        payload = mapped_aot;
+        payload_is_mapped = true;
+    } else {
+        payload = copy_aot_payload(source, &sections[aot_index]);
+        if (payload == NULL) {
+            micropixel_bundle_mapping_release(&package_out->bundle_mapping);
+            free(sections);
+            return false;
+        }
     }
 
     package_out->payload = payload;
     package_out->payload_size = sections[aot_index].size;
+    package_out->payload_is_mapped = payload_is_mapped;
     package_out->source = *source;
-    // Keep the whole-file lease alive between transient texture loads. A failed
-    // whole-file attempt selects read-copy mode for this entire package lifetime.
-    if (!micropixel_bundle_source_map(source, 0U, header.bundle_size, &package_out->bundle_mapping)) {
-        memset(&package_out->bundle_mapping, 0, sizeof(package_out->bundle_mapping));
-    }
     package_out->sections = sections;
     package_out->section_count = header.section_count;
     package_out->launch_asset_id = header.launch_asset_id;
     package_out->aot_flags = sections[aot_index].flags;
     memcpy(package_out->app_id, header.app_id, header.app_id_length);
-    ESP_LOGI(TAG, "Bundle opened: app=%s bytes=%" PRIu32 " sections=%" PRIu32 " aot=%" PRIu32 " bytes, resources=%s",
+    ESP_LOGI(TAG, "Bundle opened: app=%s bytes=%" PRIu32 " sections=%" PRIu32 " aot=%" PRIu32 " bytes (%s), resources=%s",
              package_out->app_id, header.bundle_size, header.section_count, package_out->payload_size,
+             payload_is_mapped ? "flash-mmap" : "psram-copy",
              package_out->bundle_mapping.data != NULL ? "whole-bundle-mapped" : "ram-copy");
     return true;
 }
@@ -1302,7 +1340,7 @@ void micropixel_close_aot_package(micropixel_aot_package_t* package) {
     if (package == NULL) {
         return;
     }
-    if (package->payload != NULL) {
+    if (package->payload != NULL && !package->payload_is_mapped) {
         free((void*)package->payload);
     }
     micropixel_bundle_mapping_release(&package->bundle_mapping);
