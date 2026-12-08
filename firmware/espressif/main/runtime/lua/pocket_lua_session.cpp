@@ -101,12 +101,35 @@ uint32_t Rgb565ToRgb888(uint16_t v) {
     return (r << 16U) | (g << 8U) | b;
 }
 
-micropixel_font_handle_t FontForRequestedPx(uint16_t px) {
-    if (px <= 15U) return MICROPIXEL_SYSTEM_FONT_SMALL;
-    if (px <= 22U) return MICROPIXEL_SYSTEM_FONT_MEDIUM;
-    if (px <= 28U) return MICROPIXEL_SYSTEM_FONT_LARGE;
+micropixel_font_handle_t FontForRequestedPx(uint16_t px, uint16_t boost_px = 0U) {
+    const uint32_t eff = static_cast<uint32_t>(px) + boost_px;
+    if (eff <= 15U) return MICROPIXEL_SYSTEM_FONT_SMALL;
+    if (eff <= 22U) return MICROPIXEL_SYSTEM_FONT_MEDIUM;
+    if (eff <= 28U) return MICROPIXEL_SYSTEM_FONT_LARGE;
     return MICROPIXEL_SYSTEM_FONT_TITLE;
 }
+
+struct HitRect final {
+    int32_t x{};
+    int32_t y{};
+    int32_t w{};
+    int32_t h{};
+
+    [[nodiscard]] bool Contains(int32_t px, int32_t py) const {
+        return px >= x && py >= y && px < (x + w) && py < (y + h);
+    }
+};
+
+// D1001 800x1280 interactive hitboxes: all placed cleanly outside SystemGestureRouter's
+// top reserved edge (y < 128) and bottom reserved center edge (y >= 1205).
+constexpr HitRect kPadUpBtn{176, 948, 128, 72};
+constexpr HitRect kPadLeftBtn{36, 1030, 128, 72};
+constexpr HitRect kPadCenterBtn{176, 1030, 128, 72};
+constexpr HitRect kPadRightBtn{316, 1030, 128, 72};
+constexpr HitRect kPadDownBtn{176, 1112, 128, 72};
+constexpr HitRect kActionTapBtn{492, 948, 272, 154};
+constexpr HitRect kCompatModeBtn{492, 1112, 272, 72};
+constexpr HitRect kFullModeBtn{620, 1128, 160, 56};
 
 struct Rgb565Canvas final {
     uint16_t* pixels{};
@@ -169,6 +192,48 @@ struct Rgb565Canvas final {
         }
     }
 };
+
+void DrawUiButton(Rgb565Canvas& canvas, device::GraphicsService& gfx, const HitRect& rect, uint16_t bg_color,
+                  uint16_t border_color, uint32_t text_rgb, micropixel_font_handle_t font, const char* label,
+                  const char* sublabel = nullptr) {
+    canvas.FillRect(rect.x, rect.y, rect.w, rect.h, bg_color);
+    canvas.StrokeRect(rect.x, rect.y, rect.w, rect.h, border_color);
+    if (rect.w > 4 && rect.h > 4) {
+        canvas.StrokeRect(rect.x + 1, rect.y + 1, rect.w - 2, rect.h - 2, border_color);
+    }
+    const device::TextTarget target{
+        .pixels = reinterpret_cast<uint8_t*>(canvas.pixels),
+        .width = canvas.width,
+        .height = canvas.height,
+        .pitch = canvas.width * 2U,
+        .byte_swapped = canvas.byte_swapped,
+    };
+    const size_t len = label ? std::strlen(label) : 0U;
+    if (len > 0U) {
+        int32_t tw = static_cast<int32_t>(len * 10U);
+        int32_t th = 20;
+        if (auto m = gfx.MeasureText(font, label, len); m && m->width > 0U && m->height > 0U) {
+            tw = static_cast<int32_t>(m->width);
+            th = static_cast<int32_t>(m->height);
+        }
+        const int32_t tx = rect.x + std::max<int32_t>(4, (rect.w - tw) / 2);
+        const int32_t ty = sublabel ? (rect.y + std::max<int32_t>(4, (rect.h / 2) - th - 4))
+                                    : (rect.y + std::max<int32_t>(4, (rect.h - th) / 2));
+        (void)gfx.DrawText(target, tx, ty, text_rgb, font, label, len);
+    }
+    if (sublabel && sublabel[0] != '\0') {
+        const size_t slen = std::strlen(sublabel);
+        int32_t sw = static_cast<int32_t>(slen * 8U);
+        int32_t sh = 14;
+        if (auto m = gfx.MeasureText(MICROPIXEL_SYSTEM_FONT_SMALL, sublabel, slen); m && m->width > 0U) {
+            sw = static_cast<int32_t>(m->width);
+            sh = static_cast<int32_t>(m->height);
+        }
+        const int32_t sx = rect.x + std::max<int32_t>(4, (rect.w - sw) / 2);
+        const int32_t sy = rect.y + (rect.h / 2) + std::max<int32_t>(4, (rect.h / 4) - sh / 2);
+        (void)gfx.DrawText(target, sx, sy, 0x9fb0c4U, MICROPIXEL_SYSTEM_FONT_SMALL, sublabel, slen);
+    }
+}
 
 struct CcuiReader final {
     const uint8_t* data{};
@@ -309,21 +374,22 @@ struct Measured final {
     int32_t h{};
 };
 
-Measured MeasureCcuiText(device::GraphicsService& gfx, const uint8_t* text, uint16_t len, uint16_t font_size) {
-    if (!text || len == 0U) return {0, static_cast<int32_t>(font_size ? font_size : 16U)};
-    const auto font = FontForRequestedPx(font_size);
+Measured MeasureCcuiText(device::GraphicsService& gfx, const uint8_t* text, uint16_t len, uint16_t font_size,
+                         uint16_t font_boost) {
+    if (!text || len == 0U) return {0, static_cast<int32_t>((font_size ? font_size : 16U) + font_boost)};
+    const auto font = FontForRequestedPx(font_size, font_boost);
     if (auto m = gfx.MeasureText(font, reinterpret_cast<const char*>(text), len); m && m->width > 0U && m->height > 0U) {
         return {static_cast<int32_t>(m->width), static_cast<int32_t>(m->height)};
     }
-    return {static_cast<int32_t>(len * 9U), static_cast<int32_t>(font_size ? font_size : 18U)};
+    return {static_cast<int32_t>(len * 9U), static_cast<int32_t>((font_size ? font_size : 18U) + font_boost)};
 }
 
 Measured MeasureCcuiNode(const CcuiTree& tree, uint16_t idx, int32_t avail_w, int32_t avail_h,
-                         device::GraphicsService& gfx, size_t depth) {
+                         device::GraphicsService& gfx, size_t depth, uint16_t font_boost) {
     if (idx >= tree.count || depth > kCcuiMaxDepth || avail_w <= 0 || avail_h <= 0) return {0, 0};
     const CcuiNode& n = tree.nodes[idx];
     if (n.kind == kCcuiText) {
-        auto m = MeasureCcuiText(gfx, n.text, n.text_len, n.font_size);
+        auto m = MeasureCcuiText(gfx, n.text, n.text_len, n.font_size, font_boost);
         return {std::min(m.w, avail_w), std::min(m.h, avail_h)};
     }
     if (n.kind == kCcuiSpace) {
@@ -331,7 +397,7 @@ Measured MeasureCcuiNode(const CcuiTree& tree, uint16_t idx, int32_t avail_w, in
         return {v, v};
     }
     if (n.kind == kCcuiGauge) {
-        return {avail_w, std::min<int32_t>(56, avail_h)};
+        return {avail_w, std::min<int32_t>(56 + font_boost, avail_h)};
     }
     if (n.kind == kCcuiCanvas) {
         return {std::min<int32_t>(n.canvas_w ? n.canvas_w : avail_w, avail_w),
@@ -344,7 +410,7 @@ Measured MeasureCcuiNode(const CcuiTree& tree, uint16_t idx, int32_t avail_w, in
     if (n.kind == kCcuiStack) {
         int32_t mw = 0, mh = 0;
         for (uint16_t i = 0; i < n.child_count; ++i) {
-            auto cm = MeasureCcuiNode(tree, n.children[i], iw, ih, gfx, depth + 1U);
+            auto cm = MeasureCcuiNode(tree, n.children[i], iw, ih, gfx, depth + 1U, font_boost);
             mw = std::max(mw, cm.w);
             mh = std::max(mh, cm.h);
         }
@@ -354,7 +420,7 @@ Measured MeasureCcuiNode(const CcuiTree& tree, uint16_t idx, int32_t avail_w, in
     int32_t sum_main = 0, max_cross = 0;
     for (uint16_t i = 0; i < n.child_count; ++i) {
         const CcuiNode& c = tree.nodes[n.children[i]];
-        auto cm = MeasureCcuiNode(tree, n.children[i], iw, ih, gfx, depth + 1U);
+        auto cm = MeasureCcuiNode(tree, n.children[i], iw, ih, gfx, depth + 1U, font_boost);
         if (is_row) {
             sum_main += (c.flags == 1U) ? static_cast<int32_t>(c.size_value) : cm.w;
             max_cross = std::max(max_cross, cm.h);
@@ -371,7 +437,7 @@ Measured MeasureCcuiNode(const CcuiTree& tree, uint16_t idx, int32_t avail_w, in
 }
 
 void LayoutCcuiNode(CcuiTree& tree, uint16_t idx, int32_t x, int32_t y, int32_t w, int32_t h,
-                    device::GraphicsService& gfx, size_t depth) {
+                    device::GraphicsService& gfx, size_t depth, uint16_t font_boost) {
     if (idx >= tree.count || depth > kCcuiMaxDepth) return;
     CcuiNode& n = tree.nodes[idx];
     n.rx = x;
@@ -383,7 +449,7 @@ void LayoutCcuiNode(CcuiTree& tree, uint16_t idx, int32_t x, int32_t y, int32_t 
         const int32_t pad = static_cast<int32_t>(n.padding);
         for (uint16_t i = 0; i < n.child_count; ++i) {
             LayoutCcuiNode(tree, n.children[i], x + pad, y + pad, std::max<int32_t>(0, w - pad * 2),
-                           std::max<int32_t>(0, h - pad * 2), gfx, depth + 1U);
+                           std::max<int32_t>(0, h - pad * 2), gfx, depth + 1U, font_boost);
         }
         return;
     }
@@ -407,7 +473,7 @@ void LayoutCcuiNode(CcuiTree& tree, uint16_t idx, int32_t x, int32_t y, int32_t 
 
     for (uint16_t i = 0; i < n.child_count; ++i) {
         const CcuiNode& c = tree.nodes[n.children[i]];
-        measured[i] = MeasureCcuiNode(tree, n.children[i], iw, ih, gfx, depth + 1U);
+        measured[i] = MeasureCcuiNode(tree, n.children[i], iw, ih, gfx, depth + 1U, font_boost);
         const bool container_fill = c.flags == 2U && (c.kind == kCcuiCanvas || c.kind == kCcuiColumn ||
                                                       c.kind == kCcuiRow || c.kind == kCcuiStack || c.kind == kCcuiList);
         if (c.flags == 1U) {
@@ -452,13 +518,13 @@ void LayoutCcuiNode(CcuiTree& tree, uint16_t idx, int32_t x, int32_t y, int32_t 
             if (n.cross_align == 1U) cy = iy + (total_cross - ch) / 2;
             else if (n.cross_align == 2U) cy = iy + (total_cross - ch);
         }
-        LayoutCcuiNode(tree, n.children[i], cx, cy, cw, ch, gfx, depth + 1U);
+        LayoutCcuiNode(tree, n.children[i], cx, cy, cw, ch, gfx, depth + 1U, font_boost);
         cursor += mains[i] + gap;
     }
 }
 
 void PaintCcuiNode(const CcuiTree& tree, uint16_t idx, Rgb565Canvas& canvas, device::GraphicsService& gfx,
-                   size_t depth) {
+                   size_t depth, uint16_t font_boost) {
     if (idx >= tree.count || depth > kCcuiMaxDepth) return;
     const CcuiNode& n = tree.nodes[idx];
     const device::TextTarget target{
@@ -470,8 +536,8 @@ void PaintCcuiNode(const CcuiTree& tree, uint16_t idx, Rgb565Canvas& canvas, dev
     };
 
     if (n.kind == kCcuiText && n.text && n.text_len > 0U) {
-        const auto font = FontForRequestedPx(n.font_size);
-        const auto m = MeasureCcuiText(gfx, n.text, n.text_len, n.font_size);
+        const auto font = FontForRequestedPx(n.font_size, font_boost);
+        const auto m = MeasureCcuiText(gfx, n.text, n.text_len, n.font_size, font_boost);
         int32_t tx = n.rx;
         if (n.text_align == 1U && n.rw > m.w) tx = n.rx + (n.rw - m.w) / 2;
         else if (n.text_align == 2U && n.rw > m.w) tx = n.rx + (n.rw - m.w);
@@ -484,15 +550,16 @@ void PaintCcuiNode(const CcuiTree& tree, uint16_t idx, Rgb565Canvas& canvas, dev
                                                  static_cast<float>(n.gauge_max - n.gauge_min),
                                              0.0f, 1.0f)
                                 : 0.0f;
-        const int32_t bar_h = 18;
+        const int32_t bar_h = font_boost > 0U ? 24 : 18;
         const int32_t bar_y = n.ry + 4;
         canvas.FillRect(n.rx, bar_y, n.rw, bar_h, EncodeRgb565(38, 46, 56, canvas.byte_swapped));
         canvas.FillRect(n.rx + 2, bar_y + 2, static_cast<int32_t>((n.rw - 4) * ratio), bar_h - 4,
                         EncodeRgb565(46, 204, 152, canvas.byte_swapped));
         if (n.gauge_label && n.gauge_label_len > 0U) {
-            const auto m = MeasureCcuiText(gfx, n.gauge_label, n.gauge_label_len, 14U);
+            const auto label_font = FontForRequestedPx(14U, font_boost);
+            const auto m = MeasureCcuiText(gfx, n.gauge_label, n.gauge_label_len, 14U, font_boost);
             const int32_t tx = n.rw > m.w ? n.rx + (n.rw - m.w) / 2 : n.rx;
-            (void)gfx.DrawText(target, tx, bar_y + bar_h + 6, 0xb2beccU, MICROPIXEL_SYSTEM_FONT_SMALL,
+            (void)gfx.DrawText(target, tx, bar_y + bar_h + 6, 0xb2beccU, label_font,
                                reinterpret_cast<const char*>(n.gauge_label), n.gauge_label_len);
         }
         return;
@@ -530,7 +597,8 @@ void PaintCcuiNode(const CcuiTree& tree, uint16_t idx, Rgb565Canvas& canvas, dev
                 const uint8_t* tptr = nullptr;
                 if (sub.I16(x) && sub.I16(y) && sub.U16(fsz) && sub.U16(tlen) && sub.Take(tlen, &tptr)) {
                     if (has_color) (void)sub.U16(c565);
-                    (void)gfx.DrawText(target, n.rx + x, n.ry + y, Rgb565ToRgb888(c565), FontForRequestedPx(fsz),
+                    (void)gfx.DrawText(target, n.rx + x, n.ry + y, Rgb565ToRgb888(c565),
+                                       FontForRequestedPx(fsz, font_boost),
                                        reinterpret_cast<const char*>(tptr), tlen);
                 }
             } else if (ckind == kCanvasSprite) {
@@ -555,7 +623,7 @@ void PaintCcuiNode(const CcuiTree& tree, uint16_t idx, Rgb565Canvas& canvas, dev
     }
 
     for (uint16_t i = 0; i < n.child_count; ++i) {
-        PaintCcuiNode(tree, n.children[i], canvas, gfx, depth + 1U);
+        PaintCcuiNode(tree, n.children[i], canvas, gfx, depth + 1U, font_boost);
     }
 }
 
@@ -618,10 +686,13 @@ bool PocketLuaSession::TouchSinkTrampoline(void* context, const device::TouchSam
 }
 
 void PocketLuaSession::SurfaceReleaseTrampoline(void* context, uint8_t buffer_index, uint64_t timestamp_us) {
-    (void)buffer_index;
     (void)timestamp_us;
     auto* self = static_cast<PocketLuaSession*>(context);
-    if (self && self->surface_free_sem_) {
+    if (!self) return;
+    if (buffer_index < kSurfaceBuffers) {
+        self->free_buffer_mask_.fetch_or(static_cast<uint8_t>(1U << buffer_index), std::memory_order_release);
+    }
+    if (self->surface_free_sem_) {
         (void)xSemaphoreGive(self->surface_free_sem_);
     }
 }
@@ -646,6 +717,7 @@ std::expected<std::unique_ptr<PocketLuaSession>, AppSessionFailure> PocketLuaSes
         std::snprintf(f.detail.data(), f.detail.size(), "failed to allocate PocketLuaSession RTOS sync objects");
         return std::unexpected(f);
     }
+    session->free_buffer_mask_.store(static_cast<uint8_t>((1U << kSurfaceBuffers) - 1U), std::memory_order_release);
     (void)xSemaphoreGive(session->surface_free_sem_);
 
     if (auto res = session->InitializeVm(); !res) return std::unexpected(res.error());
@@ -787,6 +859,58 @@ std::expected<void, AppSessionFailure> PocketLuaSession::InitializeVm() {
     return {};
 }
 
+void PocketLuaSession::UpdateViewportGeometry(bool compat_mode) {
+    const bool allow_compat = !(phys_width_ == 480U && phys_height_ == 480U);
+    if (compat_mode && allow_compat) {
+        compat_centered_ = true;
+        logical_width_ = 480U;
+        logical_height_ = 480U;
+        const uint32_t side = std::min(phys_width_, phys_height_);
+        view_draw_w_ = side;
+        view_draw_h_ = side;
+        view_offset_x_ = (phys_width_ - side) / 2U;
+        // On D1001 portrait (800x1280), reserve top status/header bar (y=0..128, matching
+        // SystemGestureRouter's 1/10 top reserved edge) and bottom Control Deck (y=932..1192),
+        // keeping y>=1205 completely clear for MicroPixel's bottom swipe-up Home gesture strip.
+        if (phys_height_ >= side + 360U) {
+            view_offset_y_ = 128U;
+        } else {
+            view_offset_y_ = (phys_height_ - side) / 2U;
+        }
+    } else {
+        compat_centered_ = false;
+        logical_width_ = phys_width_;
+        logical_height_ = phys_height_;
+        view_offset_x_ = 0U;
+        view_offset_y_ = 0U;
+        view_draw_w_ = phys_width_;
+        view_draw_h_ = phys_height_;
+    }
+}
+
+void PocketLuaSession::ToggleDisplayMode() {
+    if (phys_width_ == 480U && phys_height_ == 480U) return;
+    UpdateViewportGeometry(!compat_centered_);
+    pointer_down_ = false;
+    ++surface_revision_;
+
+    ESP_LOGI(kTag, "display mode -> %s (%ux%u, rev=%lu)", compat_centered_ ? "480x480 compat" : "full native",
+             static_cast<unsigned>(logical_width_), static_cast<unsigned>(logical_height_),
+             static_cast<unsigned long>(surface_revision_));
+
+    uint8_t ev[16U + 4U + 17U + 10U]{};
+    const char* cap = "display.surface@1";
+    const uint16_t cap_len = 17U;
+    BuildCcevHeader(ev, 3U, 0U, 4U + cap_len + 10U);
+    PutU16(ev + 16, cap_len);
+    PutU16(ev + 18, 0U);
+    std::memcpy(ev + 20, cap, cap_len);
+    BuildSurfaceSnapshot(ev + 20 + cap_len, static_cast<uint16_t>(logical_width_),
+                         static_cast<uint16_t>(logical_height_), surface_revision_);
+    (void)CallLuaExport("cc_app_event", ev, sizeof(ev));
+    render_requested_ = true;
+}
+
 std::expected<void, AppSessionFailure> PocketLuaSession::InitializeSurface() {
     auto info = devices_.graphics().GetInfo();
     if (!info) {
@@ -799,41 +923,29 @@ std::expected<void, AppSessionFailure> PocketLuaSession::InitializeSurface() {
     phys_height_ = info->height;
 
     const uint32_t surface_flag = package_.raw().aot_flags & MICROPIXEL_BUNDLE_LUA_SURFACE_MASK;
-    const bool native_full =
+    const bool start_full =
         surface_flag == MICROPIXEL_BUNDLE_LUA_SURFACE_PORTRAIT || (phys_width_ == 480U && phys_height_ == 480U);
-    if (native_full) {
-        compat_centered_ = false;
-        logical_width_ = phys_width_;
-        logical_height_ = phys_height_;
-        view_offset_x_ = 0U;
-        view_offset_y_ = 0U;
-        view_draw_w_ = phys_width_;
-        view_draw_h_ = phys_height_;
-    } else {
-        compat_centered_ = true;
-        logical_width_ = 480U;
-        logical_height_ = 480U;
-        const uint32_t side = std::min(phys_width_, phys_height_);
-        view_draw_w_ = side;
-        view_draw_h_ = side;
-        view_offset_x_ = (phys_width_ - side) / 2U;
-        view_offset_y_ = (phys_height_ - side) / 2U;
-    }
+    UpdateViewportGeometry(!start_full);
 
     surface_pitch_ = phys_width_ * 2U;
     const size_t bytes = static_cast<size_t>(surface_pitch_) * phys_height_;
-    surface_pixels_ = static_cast<uint8_t*>(
-        heap_caps_aligned_alloc(MICROPIXEL_SURFACE_BUFFER_ALIGNMENT, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!surface_pixels_) {
-        AppSessionFailure f{};
-        f.code = AppSessionError::kGuestServices;
-        std::snprintf(f.detail.data(), f.detail.size(), "out of PSRAM for DirectSurface buffer");
-        return std::unexpected(f);
+    for (uint32_t i = 0; i < kSurfaceBuffers; ++i) {
+        surface_pixels_[i] = static_cast<uint8_t*>(
+            heap_caps_aligned_alloc(MICROPIXEL_SURFACE_BUFFER_ALIGNMENT, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!surface_pixels_[i]) {
+            AppSessionFailure f{};
+            f.code = AppSessionError::kGuestServices;
+            std::snprintf(f.detail.data(), f.detail.size(), "out of PSRAM for DirectSurface buffer %u",
+                          static_cast<unsigned>(i));
+            return std::unexpected(f);
+        }
+        std::memset(surface_pixels_[i], 0, bytes);
     }
-    std::memset(surface_pixels_, 0, bytes);
 
-    if (compat_centered_) {
-        const size_t lbytes = static_cast<size_t>(logical_width_) * logical_height_ * 2U;
+    // Always allocate the 480x480 logical scratch buffer on non-480x480 displays so users can
+    // live-toggle between 480x480 Compat and Full 800x1280 at runtime without reallocating.
+    if (!(phys_width_ == 480U && phys_height_ == 480U)) {
+        const size_t lbytes = 480U * 480U * 2U;
         logical_pixels_ = static_cast<uint8_t*>(
             heap_caps_aligned_alloc(MICROPIXEL_SURFACE_BUFFER_ALIGNMENT, lbytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (!logical_pixels_) {
@@ -849,7 +961,7 @@ std::expected<void, AppSessionFailure> PocketLuaSession::InitializeSurface() {
         .width = phys_width_,
         .height = phys_height_,
         .pixel_format = MICROPIXEL_PIXEL_FORMAT_RGB565,
-        .buffer_count = 1U,
+        .buffer_count = kSurfaceBuffers,
         .flags = 0U,
     };
     const device::DirectSurfaceReleaseSink sink{
@@ -866,6 +978,15 @@ std::expected<void, AppSessionFailure> PocketLuaSession::InitializeSurface() {
     }
     byte_swapped_ = (ds_info->native_flags & MICROPIXEL_SURFACE_NATIVE_RGB565_BYTE_SWAPPED) != 0U;
     surface_created_ = true;
+
+    // Bind touch during Create() (before ready_sink transitions out of Hall), matching WAMR AppSession.
+    devices_.input().BindTouchSink(TouchSinkTrampoline, this);
+    touch_bound_ = true;
+
+    ESP_LOGI(kTag, "DirectSurface ready: phys=%ux%u logical=%ux%u compat=%d buffers=%u byte_swapped=%d",
+             static_cast<unsigned>(phys_width_), static_cast<unsigned>(phys_height_),
+             static_cast<unsigned>(logical_width_), static_cast<unsigned>(logical_height_), compat_centered_ ? 1 : 0,
+             static_cast<unsigned>(kSurfaceBuffers), byte_swapped_ ? 1 : 0);
     return {};
 }
 
@@ -899,8 +1020,10 @@ void PocketLuaSession::Teardown() {
     resp_count_ = resp_head_ = resp_tail_ = 0U;
     heap_caps_free(logical_pixels_);
     logical_pixels_ = nullptr;
-    heap_caps_free(surface_pixels_);
-    surface_pixels_ = nullptr;
+    for (uint32_t i = 0; i < kSurfaceBuffers; ++i) {
+        heap_caps_free(surface_pixels_[i]);
+        surface_pixels_[i] = nullptr;
+    }
     if (touch_queue_) {
         vQueueDelete(touch_queue_);
         touch_queue_ = nullptr;
@@ -933,51 +1056,101 @@ int32_t PocketLuaSession::CallLuaExport(const char* name, const uint8_t* payload
 }
 
 void PocketLuaSession::RenderCcuiAndPresent(const uint8_t* ccui_bytes, size_t ccui_len) {
-    if (!surface_created_ || !surface_pixels_ || !ccui_bytes || ccui_len < 8U ||
-        std::memcmp(ccui_bytes, "CCUI", 4U) != 0) {
+    if (!surface_created_ || !ccui_bytes || ccui_len < 8U || std::memcmp(ccui_bytes, "CCUI", 4U) != 0) {
         return;
     }
+
+    // Acquire a free DirectSurface buffer from the double-buffered pool so exclusive scanout
+    // (which retains the front buffer until the next buffer flips in) never stalls with STALE_STATE.
+    uint8_t buf_idx = kSurfaceBuffers;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint8_t mask = free_buffer_mask_.load(std::memory_order_acquire);
+        for (uint32_t k = 0; k < kSurfaceBuffers; ++k) {
+            const uint8_t cand = static_cast<uint8_t>((next_buffer_ + k) % kSurfaceBuffers);
+            const uint8_t bit = static_cast<uint8_t>(1U << cand);
+            if ((mask & bit) != 0U) {
+                free_buffer_mask_.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel);
+                buf_idx = cand;
+                break;
+            }
+        }
+        if (buf_idx < kSurfaceBuffers) break;
+        (void)xSemaphoreTake(surface_free_sem_, pdMS_TO_TICKS(50));
+    }
+    if (buf_idx >= kSurfaceBuffers || !surface_pixels_[buf_idx]) {
+        ESP_LOGW(kTag, "RenderCcuiAndPresent skipped: no free DirectSurface buffer (mask=0x%02x)",
+                 static_cast<unsigned>(free_buffer_mask_.load(std::memory_order_acquire)));
+        return;
+    }
+    uint8_t* frame_buf = surface_pixels_[buf_idx];
+
     auto* tree = static_cast<CcuiTree*>(heap_caps_calloc(1U, sizeof(CcuiTree), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!tree) return;
+    if (!tree) {
+        free_buffer_mask_.fetch_or(static_cast<uint8_t>(1U << buf_idx), std::memory_order_release);
+        return;
+    }
 
     CcuiReader r{ccui_bytes, ccui_len, 8U};
     const uint16_t root_idx = ParseCcuiNode(*tree, r, 0U);
     if (root_idx == UINT16_MAX) {
         heap_caps_free(tree);
+        free_buffer_mask_.fetch_or(static_cast<uint8_t>(1U << buf_idx), std::memory_order_release);
         return;
     }
-    LayoutCcuiNode(*tree, root_idx, 0, 0, static_cast<int32_t>(logical_width_), static_cast<int32_t>(logical_height_),
-                   devices_.graphics(), 0U);
 
-    // Wait for previous DirectSurface presentation to finish reading surface_pixels_
-    (void)xSemaphoreTake(surface_free_sem_, pdMS_TO_TICKS(100));
+    const bool has_d1001_chrome = phys_width_ >= 640U && phys_height_ >= 960U;
 
     if (!compat_centered_) {
-        Rgb565Canvas canvas{reinterpret_cast<uint16_t*>(surface_pixels_), phys_width_, phys_height_, byte_swapped_};
+        const uint16_t font_boost = has_d1001_chrome ? 6U : 0U;
+        const int32_t safe_top = has_d1001_chrome ? 64 : 0;
+        const int32_t safe_bottom = has_d1001_chrome ? 96 : 0;
+        LayoutCcuiNode(*tree, root_idx, 0, safe_top, static_cast<int32_t>(logical_width_),
+                       static_cast<int32_t>(logical_height_) - safe_top - safe_bottom, devices_.graphics(), 0U,
+                       font_boost);
+
+        Rgb565Canvas canvas{reinterpret_cast<uint16_t*>(frame_buf), phys_width_, phys_height_, byte_swapped_};
         canvas.Clear(EncodeRgb565(13, 17, 23, byte_swapped_));
-        PaintCcuiNode(*tree, root_idx, canvas, devices_.graphics(), 0U);
+        PaintCcuiNode(*tree, root_idx, canvas, devices_.graphics(), 0U, font_boost);
+
+        if (has_d1001_chrome) {
+            DrawUiButton(canvas, devices_.graphics(), kFullModeBtn, EncodeRgb565(26, 36, 52, byte_swapped_),
+                         EncodeRgb565(74, 158, 255, byte_swapped_), 0xd8ecffU, MICROPIXEL_SYSTEM_FONT_SMALL,
+                         "480x480");
+        }
     } else {
+        LayoutCcuiNode(*tree, root_idx, 0, 0, static_cast<int32_t>(logical_width_),
+                       static_cast<int32_t>(logical_height_), devices_.graphics(), 0U, 0U);
+
         Rgb565Canvas lcanvas{reinterpret_cast<uint16_t*>(logical_pixels_), logical_width_, logical_height_,
                              byte_swapped_};
         lcanvas.Clear(EncodeRgb565(13, 17, 23, byte_swapped_));
-        PaintCcuiNode(*tree, root_idx, lcanvas, devices_.graphics(), 0U);
+        PaintCcuiNode(*tree, root_idx, lcanvas, devices_.graphics(), 0U, 0U);
 
-        Rgb565Canvas outer{reinterpret_cast<uint16_t*>(surface_pixels_), phys_width_, phys_height_, byte_swapped_};
+        Rgb565Canvas outer{reinterpret_cast<uint16_t*>(frame_buf), phys_width_, phys_height_, byte_swapped_};
         outer.Clear(EncodeRgb565(8, 11, 16, byte_swapped_));
+
+        // Top non-interactive status header bar (y=0..126, safely inside top swipe-down zone)
         const device::TextTarget header_target{
-            .pixels = surface_pixels_,
+            .pixels = frame_buf,
             .width = phys_width_,
             .height = phys_height_,
             .pitch = surface_pitch_,
             .byte_swapped = byte_swapped_,
         };
-        const char* banner = "POCKET LUA · 480x480 COMPAT";
-        (void)devices_.graphics().DrawText(header_target, static_cast<int32_t>(phys_width_ / 2U - 140U),
-                                           static_cast<int32_t>(view_offset_y_ / 2U - 10U), 0x6e7e94U,
-                                           MICROPIXEL_SYSTEM_FONT_SMALL, banner, std::strlen(banner));
+        if (has_d1001_chrome) {
+            outer.FillRect(0, 0, static_cast<int32_t>(phys_width_), static_cast<int32_t>(view_offset_y_ - 2U),
+                           EncodeRgb565(14, 20, 29, byte_swapped_));
+            const char* title = app_id();
+            (void)devices_.graphics().DrawText(header_target, 24, 52, 0xe8f1faU, MICROPIXEL_SYSTEM_FONT_LARGE, title,
+                                               std::strlen(title));
+            const char* sub = "POCKET LUA  480x480 COMPAT  |  D1001";
+            (void)devices_.graphics().DrawText(header_target, 24, 90, 0x6f86a0U, MICROPIXEL_SYSTEM_FONT_SMALL, sub,
+                                               std::strlen(sub));
+        }
 
+        // Blit scaled 480x480 logical viewport into D1001 800x800 frame (y=128..928)
         const uint16_t* src = reinterpret_cast<const uint16_t*>(logical_pixels_);
-        uint16_t* dst = reinterpret_cast<uint16_t*>(surface_pixels_);
+        uint16_t* dst = reinterpret_cast<uint16_t*>(frame_buf);
         for (uint32_t dy = 0U; dy < view_draw_h_; ++dy) {
             const uint32_t sy = (dy * logical_height_) / view_draw_h_;
             const uint16_t* srow = src + static_cast<size_t>(sy) * logical_width_;
@@ -986,23 +1159,59 @@ void PocketLuaSession::RenderCcuiAndPresent(const uint8_t* ccui_bytes, size_t cc
                 drow[dx] = srow[(dx * logical_width_) / view_draw_w_];
             }
         }
+        outer.StrokeRect(static_cast<int32_t>(view_offset_x_), static_cast<int32_t>(view_offset_y_) - 1,
+                         static_cast<int32_t>(view_draw_w_), static_cast<int32_t>(view_draw_h_) + 2,
+                         EncodeRgb565(46, 62, 82, byte_swapped_));
+
+        // Bottom D1001 Control Deck (y=932..1192, leaving y>=1205 clear for bottom swipe-up Home gesture)
+        if (has_d1001_chrome && phys_height_ >= view_offset_y_ + view_draw_h_ + 280U) {
+            outer.FillRect(0, static_cast<int32_t>(view_offset_y_ + view_draw_h_ + 2U),
+                           static_cast<int32_t>(phys_width_),
+                           static_cast<int32_t>(phys_height_ - (view_offset_y_ + view_draw_h_ + 2U)),
+                           EncodeRgb565(11, 15, 22, byte_swapped_));
+
+            const uint16_t pad_bg = EncodeRgb565(22, 30, 42, byte_swapped_);
+            const uint16_t pad_border = EncodeRgb565(56, 78, 104, byte_swapped_);
+            DrawUiButton(outer, devices_.graphics(), kPadUpBtn, pad_bg, pad_border, 0xe8f1faU,
+                         MICROPIXEL_SYSTEM_FONT_MEDIUM, "UP");
+            DrawUiButton(outer, devices_.graphics(), kPadLeftBtn, pad_bg, pad_border, 0xe8f1faU,
+                         MICROPIXEL_SYSTEM_FONT_MEDIUM, "LEFT");
+            DrawUiButton(outer, devices_.graphics(), kPadCenterBtn, EncodeRgb565(18, 25, 36, byte_swapped_),
+                         EncodeRgb565(46, 62, 84, byte_swapped_), 0x8ea4beU, MICROPIXEL_SYSTEM_FONT_SMALL, "TAP");
+            DrawUiButton(outer, devices_.graphics(), kPadRightBtn, pad_bg, pad_border, 0xe8f1faU,
+                         MICROPIXEL_SYSTEM_FONT_MEDIUM, "RIGHT");
+            DrawUiButton(outer, devices_.graphics(), kPadDownBtn, pad_bg, pad_border, 0xe8f1faU,
+                         MICROPIXEL_SYSTEM_FONT_MEDIUM, "DOWN");
+
+            DrawUiButton(outer, devices_.graphics(), kActionTapBtn, EncodeRgb565(20, 48, 42, byte_swapped_),
+                         EncodeRgb565(46, 204, 152, byte_swapped_), 0xd8fff1U, MICROPIXEL_SYSTEM_FONT_LARGE, "TAP",
+                         "Touch & swipe above");
+            DrawUiButton(outer, devices_.graphics(), kCompatModeBtn, EncodeRgb565(24, 42, 66, byte_swapped_),
+                         EncodeRgb565(64, 156, 255, byte_swapped_), 0xdcf0ffU, MICROPIXEL_SYSTEM_FONT_SMALL,
+                         "FULL 800x1280");
+        }
     }
     heap_caps_free(tree);
 
     const device::DirectSurfacePresentation pres{
-        .pixels = surface_pixels_,
+        .pixels = frame_buf,
         .length = surface_pitch_ * phys_height_,
         .pitch = surface_pitch_,
         .source_width = phys_width_,
         .source_height = phys_height_,
         .flags = 0U,
-        .buffer_index = 0U,
+        .buffer_index = buf_idx,
         .byte_swapped = byte_swapped_,
     };
-    if (!devices_.graphics().PresentDirectSurface(pres)) {
+    auto res = devices_.graphics().PresentDirectSurface(pres);
+    if (!res) {
+        ESP_LOGW(kTag, "PresentDirectSurface failed (buf=%u, status=%ld)", static_cast<unsigned>(buf_idx),
+                 static_cast<long>(res.error().status));
+        free_buffer_mask_.fetch_or(static_cast<uint8_t>(1U << buf_idx), std::memory_order_release);
         (void)xSemaphoreGive(surface_free_sem_);
     } else {
         ++frame_count_;
+        next_buffer_ = static_cast<uint8_t>((buf_idx + 1U) % kSurfaceBuffers);
     }
 }
 
@@ -1017,36 +1226,87 @@ void PocketLuaSession::SendInputEvent(uint8_t input_kind, uint8_t code, int16_t 
 }
 
 void PocketLuaSession::HandleTouchSample(const device::TouchSample& sample) {
+    if (touch_log_count_ < 8U) {
+        ++touch_log_count_;
+        ESP_LOGI(kTag, "touch #%lu phase=%u id=%lu xy=(%d,%d) compat=%d", static_cast<unsigned long>(touch_log_count_),
+                 static_cast<unsigned>(sample.phase), static_cast<unsigned long>(sample.id),
+                 static_cast<int>(sample.x), static_cast<int>(sample.y), compat_centered_ ? 1 : 0);
+    }
+
+    const bool has_d1001_chrome = phys_width_ >= 640U && phys_height_ >= 960U;
+
+    // Handle D1001 chrome controls (mode toggle + bottom tactile D-Pad / Action TAP) on press.
+    if (has_d1001_chrome && sample.phase == device::TouchPhase::kDown && !pointer_down_) {
+        const HitRect& mode_btn = compat_centered_ ? kCompatModeBtn : kFullModeBtn;
+        if (mode_btn.Contains(sample.x, sample.y)) {
+            ToggleDisplayMode();
+            return;
+        }
+        if (compat_centered_ && phys_height_ >= view_offset_y_ + view_draw_h_ + 280U) {
+            const int16_t mid_x = static_cast<int16_t>(logical_width_ / 2U);
+            const int16_t mid_y = static_cast<int16_t>(logical_height_ / 2U);
+            if (kPadUpBtn.Contains(sample.x, sample.y)) {
+                SendInputEvent(2U, 3U, mid_x, mid_y);
+                return;
+            }
+            if (kPadDownBtn.Contains(sample.x, sample.y)) {
+                SendInputEvent(2U, 4U, mid_x, mid_y);
+                return;
+            }
+            if (kPadLeftBtn.Contains(sample.x, sample.y)) {
+                SendInputEvent(2U, 1U, mid_x, mid_y);
+                return;
+            }
+            if (kPadRightBtn.Contains(sample.x, sample.y)) {
+                SendInputEvent(2U, 2U, mid_x, mid_y);
+                return;
+            }
+            if (kPadCenterBtn.Contains(sample.x, sample.y) || kActionTapBtn.Contains(sample.x, sample.y)) {
+                SendInputEvent(1U, 0U, mid_x, mid_y);
+                return;
+            }
+        }
+    }
+
     int32_t lx = sample.x;
     int32_t ly = sample.y;
     if (compat_centered_) {
         const int32_t rx = sample.x - static_cast<int32_t>(view_offset_x_);
         const int32_t ry = sample.y - static_cast<int32_t>(view_offset_y_);
-        if (rx < 0 || ry < 0 || rx >= static_cast<int32_t>(view_draw_w_) ||
-            ry >= static_cast<int32_t>(view_draw_h_)) {
+        const bool in_viewport = rx >= 0 && ry >= 0 && rx < static_cast<int32_t>(view_draw_w_) &&
+                                 ry < static_cast<int32_t>(view_draw_h_);
+        if (sample.phase == device::TouchPhase::kDown && !in_viewport) {
             return;
         }
-        lx = (rx * static_cast<int32_t>(logical_width_)) / static_cast<int32_t>(view_draw_w_);
-        ly = (ry * static_cast<int32_t>(logical_height_)) / static_cast<int32_t>(view_draw_h_);
+        // Never drop kMove/kUp/kCancel while pointer_down_ is active; clamp into viewport bounds
+        // so lifting a finger slightly past the 800x800 frame still completes the swipe/tap cleanly.
+        const int32_t crx = std::clamp<int32_t>(rx, 0, static_cast<int32_t>(view_draw_w_ - 1U));
+        const int32_t cry = std::clamp<int32_t>(ry, 0, static_cast<int32_t>(view_draw_h_ - 1U));
+        lx = (crx * static_cast<int32_t>(logical_width_)) / static_cast<int32_t>(view_draw_w_);
+        ly = (cry * static_cast<int32_t>(logical_height_)) / static_cast<int32_t>(view_draw_h_);
     }
+
     const int16_t cx = static_cast<int16_t>(std::clamp<int32_t>(lx, 0, static_cast<int32_t>(logical_width_ - 1U)));
     const int16_t cy = static_cast<int16_t>(std::clamp<int32_t>(ly, 0, static_cast<int32_t>(logical_height_ - 1U)));
 
     if (sample.phase == device::TouchPhase::kDown) {
+        if (pointer_down_) return;
         pointer_down_ = true;
+        active_pointer_id_ = sample.id;
         pointer_start_x_ = pointer_cur_x_ = cx;
         pointer_start_y_ = pointer_cur_y_ = cy;
         SendInputEvent(2U, 0U, cx, cy);
-    } else if (sample.phase == device::TouchPhase::kMove && pointer_down_) {
+    } else if (sample.phase == device::TouchPhase::kMove && pointer_down_ && sample.id == active_pointer_id_) {
         pointer_cur_x_ = cx;
         pointer_cur_y_ = cy;
         SendInputEvent(2U, 0U, cx, cy);
     } else if ((sample.phase == device::TouchPhase::kUp || sample.phase == device::TouchPhase::kCancel) &&
-               pointer_down_) {
+               pointer_down_ && (sample.phase == device::TouchPhase::kCancel || sample.id == active_pointer_id_)) {
         pointer_down_ = false;
         const int32_t dx = cx - pointer_start_x_;
         const int32_t dy = cy - pointer_start_y_;
-        if (dx * dx + dy * dy >= 36 * 36) {
+        const int32_t swipe_thresh = compat_centered_ ? 36 : 48;
+        if (dx * dx + dy * dy >= swipe_thresh * swipe_thresh) {
             const uint8_t code = std::abs(dx) >= std::abs(dy) ? (dx < 0 ? 1U : 2U) : (dy < 0 ? 3U : 4U);
             SendInputEvent(2U, code, cx, cy);
         } else {
@@ -1166,7 +1426,8 @@ int32_t PocketLuaSession::HandleCapCall(const char* capability, size_t cap_len, 
     if (cap_sv == "display.surface@1") {
         if (method == 1U) {
             uint8_t snap[10]{};
-            BuildSurfaceSnapshot(snap, static_cast<uint16_t>(logical_width_), static_cast<uint16_t>(logical_height_), 1U);
+            BuildSurfaceSnapshot(snap, static_cast<uint16_t>(logical_width_), static_cast<uint16_t>(logical_height_),
+                                 surface_revision_);
             QueueCapResponse(correlation, cap, method, 0, snap, sizeof(snap));
             return static_cast<int32_t>(correlation);
         }
@@ -1431,6 +1692,8 @@ int32_t PocketLuaSession::HandleHostCall(uint32_t op, const uint8_t* req, size_t
 }
 
 std::expected<void, AppSessionFailure> PocketLuaSession::Run() {
+    // Re-bind unconditionally after ready_sink has transitioned out of the Host UI
+    // so downstream_sink_ is guaranteed to point at PocketLuaSession.
     devices_.input().BindTouchSink(TouchSinkTrampoline, this);
     touch_bound_ = true;
 
@@ -1443,7 +1706,7 @@ std::expected<void, AppSessionFailure> PocketLuaSession::Run() {
     PutU16(init_ev + 18, 0U);
     std::memcpy(init_ev + 20, cap, cap_len);
     BuildSurfaceSnapshot(init_ev + 20 + cap_len, static_cast<uint16_t>(logical_width_),
-                         static_cast<uint16_t>(logical_height_), 1U);
+                         static_cast<uint16_t>(logical_height_), surface_revision_);
 
     if (CallLuaExport("cc_app_init", init_ev, sizeof(init_ev)) < 0) {
         AppSessionFailure f{};
@@ -1457,6 +1720,11 @@ std::expected<void, AppSessionFailure> PocketLuaSession::Run() {
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
         if (suspend_requested_.load(std::memory_order_acquire)) {
+            if (touch_bound_) {
+                devices_.input().UnbindTouchSink(this);
+                touch_bound_ = false;
+            }
+            pointer_down_ = false;
             (void)CallLuaExport("cc_app_suspend", nullptr, 0U);
             devices_.graphics().SuspendDirectSurface();
             (void)xSemaphoreGive(suspended_ack_sem_);
@@ -1466,6 +1734,11 @@ std::expected<void, AppSessionFailure> PocketLuaSession::Run() {
             }
             if (stop_requested_.load(std::memory_order_acquire)) break;
             devices_.graphics().ResumeDirectSurface();
+            // Flush any stale touch events queued before suspend and re-claim the downstream touch sink.
+            device::TouchSample stale{};
+            while (xQueueReceive(touch_queue_, &stale, 0) == pdTRUE) {}
+            devices_.input().BindTouchSink(TouchSinkTrampoline, this);
+            touch_bound_ = true;
             (void)CallLuaExport("cc_app_resume", nullptr, 0U);
             render_requested_ = true;
         }

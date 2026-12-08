@@ -26,8 +26,8 @@ namespace micropixel::runtime {
 class GuestLogSink;
 
 // Executes a zero-compile Seeed XIAO Pocket Lua (.ccapp / CCLP) package on top of
-// MicroPixel's DeviceServices (DirectSurface RGB565 + hardware fonts, Touch, IMU,
-// ES8311 Audio, NVS KV storage, Battery) without requiring WAMR AOT compilation.
+// MicroPixel's DeviceServices (double-buffered DirectSurface RGB565 + hardware fonts,
+// Touch, IMU, ES8311 Audio, NVS KV storage, Battery) without WAMR AOT compilation.
 class PocketLuaSession final {
    public:
     PocketLuaSession(const PocketLuaSession&) = delete;
@@ -47,6 +47,7 @@ class PocketLuaSession final {
    private:
     static constexpr size_t kMaxTimers = 8U;
     static constexpr size_t kMaxPendingResponses = 16U;
+    static constexpr uint32_t kSurfaceBuffers = 2U;
 
     struct TimerSlot final {
         bool active{};
@@ -69,6 +70,8 @@ class PocketLuaSession final {
 
     [[nodiscard]] std::expected<void, AppSessionFailure> InitializeVm();
     [[nodiscard]] std::expected<void, AppSessionFailure> InitializeSurface();
+    void UpdateViewportGeometry(bool compat_mode);
+    void ToggleDisplayMode();
     void Teardown();
     void RenderCcuiAndPresent(const uint8_t* ccui_bytes, size_t ccui_len);
     void HandleTouchSample(const device::TouchSample& sample);
@@ -96,22 +99,25 @@ class PocketLuaSession final {
     GuestLogSink* log_sink_{};
     cc_lua_vm* vm_{};
 
-    // Display / DirectSurface state
+    // Display / double-buffered DirectSurface state
     uint32_t phys_width_{800U};
     uint32_t phys_height_{1280U};
     uint32_t logical_width_{480U};
     uint32_t logical_height_{480U};
     uint32_t view_offset_x_{0U};
-    uint32_t view_offset_y_{240U};
+    uint32_t view_offset_y_{128U};
     uint32_t view_draw_w_{800U};
     uint32_t view_draw_h_{800U};
+    uint32_t surface_revision_{1U};
     bool compat_centered_{true};
     bool byte_swapped_{false};
     bool surface_created_{false};
-    uint8_t* surface_pixels_{};
+    uint8_t* surface_pixels_[kSurfaceBuffers]{};
     uint8_t* logical_pixels_{};
     uint32_t surface_pitch_{};
     uint32_t frame_count_{};
+    std::atomic<uint8_t> free_buffer_mask_{0x03U};
+    uint8_t next_buffer_{0U};
     SemaphoreHandle_t surface_free_sem_{};
 
     // Input & lifecycle sync
@@ -120,10 +126,12 @@ class PocketLuaSession final {
     SemaphoreHandle_t suspended_ack_sem_{};
     bool touch_bound_{false};
     bool pointer_down_{false};
+    uint32_t active_pointer_id_{0U};
     int16_t pointer_start_x_{};
     int16_t pointer_start_y_{};
     int16_t pointer_cur_x_{};
     int16_t pointer_cur_y_{};
+    uint32_t touch_log_count_{0U};
 
     // Timers & capability queue
     TimerSlot timers_[kMaxTimers]{};
