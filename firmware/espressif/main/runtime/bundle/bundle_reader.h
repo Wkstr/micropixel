@@ -32,6 +32,7 @@ typedef struct {
     uint32_t section_count;
     uint32_t launch_asset_id;
     uint32_t aot_flags;
+    bool is_lua_cclp;
     uint8_t app_id[MICROPIXEL_BUNDLE_APP_ID_MAX_LENGTH + 1U];
 } micropixel_aot_package_t;
 
@@ -110,6 +111,7 @@ void micropixel_close_asset_mapping(micropixel_bundle_asset_mapping_t* mapping);
  * Other sections are verified when opened.
  */
 bool micropixel_open_aot_package(const micropixel_bundle_source_t* source, micropixel_aot_package_t* package_out);
+bool micropixel_bundle_is_lua_cclp(const micropixel_bundle_source_t* source);
 void micropixel_close_aot_package(micropixel_aot_package_t* package);
 /* Borrows validated TOC metadata without reading or verifying section payload.
  * The package must outlive the returned pointer. Streaming consumers must verify

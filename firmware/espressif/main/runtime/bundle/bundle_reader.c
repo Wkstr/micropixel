@@ -891,7 +891,8 @@ static uint32_t validate_app_toc(const micropixel_bundle_header_t* header,
     for (uint32_t index = 0U; index < header->section_count; ++index) {
         const micropixel_bundle_section_t* section = &sections[index];
         if (!valid_section_placement(header, sections, index) ||
-            (section->kind != MICROPIXEL_BUNDLE_SECTION_AOT && section->flags != 0U)) {
+            (section->kind != MICROPIXEL_BUNDLE_SECTION_AOT && section->kind != MICROPIXEL_BUNDLE_SECTION_LUA_CCLP &&
+             section->flags != 0U)) {
             return UINT32_MAX;
         }
         if (section->kind == MICROPIXEL_BUNDLE_SECTION_AOT) {
@@ -904,6 +905,15 @@ static uint32_t validate_app_toc(const micropixel_bundle_header_t* header,
                 (section->reserved0 != MICROPIXEL_BUNDLE_AOT_TARGET_MASK_NONE &&
                  section->reserved0 != MICROPIXEL_BUNDLE_AOT_TARGET_MASK_RISCV32_ILP32F &&
                  section->reserved0 != MICROPIXEL_BUNDLE_AOT_TARGET_MASK_XTENSA_ESP32S3)) {
+                return UINT32_MAX;
+            }
+            aot_index = index;
+        } else if (section->kind == MICROPIXEL_BUNDLE_SECTION_LUA_CCLP) {
+            if (aot_index != UINT32_MAX || section->id != 0U ||
+                section->format != MICROPIXEL_BUNDLE_FORMAT_LUA_CCLP || section->width != 0U ||
+                section->height != 0U || section->stride != 0U ||
+                (section->flags & ~MICROPIXEL_BUNDLE_LUA_SURFACE_MASK) != 0U || section->reserved0 != 0U ||
+                section->size < 16U || section->size > (512U * 1024U)) {
                 return UINT32_MAX;
             }
             aot_index = index;
@@ -956,11 +966,11 @@ static uint32_t validate_app_toc(const micropixel_bundle_header_t* header,
     return aot_index != UINT32_MAX && launch_found && metadata_found ? aot_index : UINT32_MAX;
 }
 
-/* Copies the AOT section into PSRAM and verifies its hash and relocatable form. */
+/* Copies the executable section (AOT or LUA_CCLP) into PSRAM and verifies its hash and header. */
 static uint8_t* copy_aot_payload(const micropixel_bundle_source_t* source, const micropixel_bundle_section_t* aot) {
     uint8_t* payload = heap_caps_malloc(aot->size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (payload == NULL) {
-        ESP_LOGE(TAG, "AOT payload allocation failed: %" PRIu32 " bytes", aot->size);
+        ESP_LOGE(TAG, "Executable payload allocation failed: %" PRIu32 " bytes", aot->size);
         return NULL;
     }
     if (!read_logical(source, aot->offset, payload, aot->size)) {
@@ -969,11 +979,18 @@ static uint8_t* copy_aot_payload(const micropixel_bundle_source_t* source, const
     }
     const uint32_t actual_hash = fnv1a32(payload, aot->size);
     if (actual_hash != aot->hash) {
-        ESP_LOGE(TAG, "AOT section hash mismatch: expected=%08" PRIx32 " actual=%08" PRIx32, aot->hash, actual_hash);
+        ESP_LOGE(TAG, "Executable section hash mismatch: expected=%08" PRIx32 " actual=%08" PRIx32, aot->hash,
+                 actual_hash);
         free(payload);
         return NULL;
     }
-    if (wasm_runtime_is_xip_file(payload, aot->size)) {
+    if (aot->kind == MICROPIXEL_BUNDLE_SECTION_LUA_CCLP) {
+        if (aot->size < 16U || memcmp(payload, "CCLP", 4U) != 0) {
+            ESP_LOGE(TAG, "LUA_CCLP section missing CCLP magic");
+            free(payload);
+            return NULL;
+        }
+    } else if (wasm_runtime_is_xip_file(payload, aot->size)) {
         ESP_LOGE(TAG, "AOT section is an XIP image; only relocatable AOT is accepted");
         free(payload);
         return NULL;
@@ -1174,11 +1191,17 @@ bool micropixel_validate_app_package(const micropixel_bundle_source_t* source,
     }
     free(chunk);
     if (valid) {
+        const bool is_lua = sections[aot_index].kind == MICROPIXEL_BUNDLE_SECTION_LUA_CCLP;
         /* Prefer zero-copy Flash mapping when validating large AOT bundles so we don't require 15+ MiB PSRAM. */
         micropixel_bundle_mapping_t map = {0};
         if (micropixel_bundle_source_map(source, sections[aot_index].offset, sections[aot_index].size, &map) &&
             map.data != NULL) {
-            if (wasm_runtime_is_xip_file(map.data, sections[aot_index].size)) {
+            if (is_lua) {
+                if (sections[aot_index].size < 16U || memcmp(map.data, "CCLP", 4U) != 0) {
+                    ESP_LOGE(TAG, "LUA_CCLP section missing CCLP magic");
+                    valid = false;
+                }
+            } else if (wasm_runtime_is_xip_file(map.data, sections[aot_index].size)) {
                 ESP_LOGE(TAG, "AOT section is an XIP image; only relocatable AOT is accepted");
                 valid = false;
             }
@@ -1261,6 +1284,24 @@ void micropixel_close_asset_mapping(micropixel_bundle_asset_mapping_t* mapping) 
     memset(mapping, 0, sizeof(*mapping));
 }
 
+bool micropixel_bundle_is_lua_cclp(const micropixel_bundle_source_t* source) {
+    micropixel_bundle_header_t header;
+    if (!read_valid_header(source, &header, NULL, NULL)) {
+        return false;
+    }
+    for (uint32_t index = 0U; index < header.section_count; ++index) {
+        micropixel_bundle_section_t section;
+        if (!read_logical(source, header.toc_offset + index * sizeof(section), &section, sizeof(section))) {
+            return false;
+        }
+        if (section.kind == MICROPIXEL_BUNDLE_SECTION_LUA_CCLP &&
+            section.format == MICROPIXEL_BUNDLE_FORMAT_LUA_CCLP) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool micropixel_open_aot_package(const micropixel_bundle_source_t* source, micropixel_aot_package_t* package_out) {
     if (package_out == NULL) {
         return false;
@@ -1289,6 +1330,7 @@ bool micropixel_open_aot_package(const micropixel_bundle_source_t* source, micro
         memset(&package_out->bundle_mapping, 0, sizeof(package_out->bundle_mapping));
     }
 
+    const bool is_lua_cclp = sections[aot_index].kind == MICROPIXEL_BUNDLE_SECTION_LUA_CCLP;
     const uint8_t* payload = NULL;
     bool payload_is_mapped = false;
     if (package_out->bundle_mapping.data != NULL &&
@@ -1297,13 +1339,20 @@ bool micropixel_open_aot_package(const micropixel_bundle_source_t* source, micro
         const uint8_t* mapped_aot = package_out->bundle_mapping.data + sections[aot_index].offset;
         const uint32_t actual_hash = fnv1a32(mapped_aot, sections[aot_index].size);
         if (actual_hash != sections[aot_index].hash) {
-            ESP_LOGE(TAG, "AOT section hash mismatch: expected=%08" PRIx32 " actual=%08" PRIx32,
+            ESP_LOGE(TAG, "Executable section hash mismatch: expected=%08" PRIx32 " actual=%08" PRIx32,
                      sections[aot_index].hash, actual_hash);
             micropixel_bundle_mapping_release(&package_out->bundle_mapping);
             free(sections);
             return false;
         }
-        if (wasm_runtime_is_xip_file(mapped_aot, sections[aot_index].size)) {
+        if (is_lua_cclp) {
+            if (sections[aot_index].size < 16U || memcmp(mapped_aot, "CCLP", 4U) != 0) {
+                ESP_LOGE(TAG, "LUA_CCLP section missing CCLP magic");
+                micropixel_bundle_mapping_release(&package_out->bundle_mapping);
+                free(sections);
+                return false;
+            }
+        } else if (wasm_runtime_is_xip_file(mapped_aot, sections[aot_index].size)) {
             ESP_LOGE(TAG, "AOT section is an XIP image; only relocatable AOT is accepted");
             micropixel_bundle_mapping_release(&package_out->bundle_mapping);
             free(sections);
@@ -1328,11 +1377,11 @@ bool micropixel_open_aot_package(const micropixel_bundle_source_t* source, micro
     package_out->section_count = header.section_count;
     package_out->launch_asset_id = header.launch_asset_id;
     package_out->aot_flags = sections[aot_index].flags;
+    package_out->is_lua_cclp = is_lua_cclp;
     memcpy(package_out->app_id, header.app_id, header.app_id_length);
-    ESP_LOGI(TAG, "Bundle opened: app=%s bytes=%" PRIu32 " sections=%" PRIu32 " aot=%" PRIu32 " bytes (%s), resources=%s",
-             package_out->app_id, header.bundle_size, header.section_count, package_out->payload_size,
-             payload_is_mapped ? "flash-mmap" : "psram-copy",
-             package_out->bundle_mapping.data != NULL ? "whole-bundle-mapped" : "ram-copy");
+    ESP_LOGI(TAG, "Bundle opened: app=%s runtime=%s bytes=%" PRIu32 " sections=%" PRIu32 " payload=%" PRIu32 " bytes (%s)",
+             package_out->app_id, is_lua_cclp ? "pocket_lua" : "wasm_aot", header.bundle_size, header.section_count,
+             package_out->payload_size, payload_is_mapped ? "flash-mmap" : "psram-copy");
     return true;
 }
 

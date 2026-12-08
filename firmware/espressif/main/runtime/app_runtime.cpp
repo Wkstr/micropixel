@@ -9,6 +9,7 @@
 #include "runtime/abi/abi_bridge.h"
 #include "runtime/bundle/app_environment.hpp"
 #include "runtime/guest_log_sink.hpp"
+#include "runtime/lua/pocket_lua_session.hpp"
 #include "runtime/wamr/diagnostics.h"
 #include "sdkconfig.h"
 #include "work/background_executor.hpp"
@@ -44,6 +45,7 @@ AppRuntime::AppRuntime(AppRuntime&& other) noexcept
       wamr_(std::move(other.wamr_)),
       session_mutex_(std::exchange(other.session_mutex_, nullptr)),
       active_session_(std::exchange(other.active_session_, nullptr)),
+      active_lua_session_(std::exchange(other.active_lua_session_, nullptr)),
       effective_locale_(other.effective_locale_),
       session_active_(std::exchange(other.session_active_, false)),
       stop_requested_(std::exchange(other.stop_requested_, false)) {}
@@ -147,6 +149,72 @@ AppRunOutcome AppRuntime::RunApp(const InstalledApp& app,
     GiveSessionLock();
 
     micropixel_log_heap_state("AppSession create begin");
+    if (micropixel_bundle_is_lua_cclp(&app.source)) {
+        auto pkg_result = AotPackage::Load(app.source);
+        if (!pkg_result) {
+            outcome.error = AppSessionError::kPackageLoad;
+            (void)std::snprintf(outcome.detail.data(), outcome.detail.size(), "failed to open Pocket Lua bundle");
+            if (TakeSessionLock()) {
+                if (stop_requested_) outcome.completion = AppCompletion::kStopped;
+                session_active_ = false;
+                stop_requested_ = false;
+                GiveSessionLock();
+            }
+            return outcome;
+        }
+        auto lua_result = PocketLuaSession::Create(devices_, std::move(*pkg_result), log_sink_);
+        if (!lua_result) {
+            if (lua_result.error().app_id[0] != '\0') outcome.app_id = lua_result.error().app_id;
+            outcome.error = lua_result.error().code;
+            outcome.detail = lua_result.error().detail;
+            if (TakeSessionLock()) {
+                if (stop_requested_) outcome.completion = AppCompletion::kStopped;
+                session_active_ = false;
+                stop_requested_ = false;
+                GiveSessionLock();
+            }
+            return outcome;
+        }
+        {
+            std::unique_ptr<PocketLuaSession> lua_session = std::move(*lua_result);
+            CopyAppId(lua_session->app_id(), outcome.app_id);
+            bool stop_before_run = false;
+            if (TakeSessionLock()) {
+                active_lua_session_ = lua_session.get();
+                stop_before_run = stop_requested_;
+                GiveSessionLock();
+            }
+            if (ready_sink != nullptr) {
+                ready_sink(ready_context);
+            }
+            if (stop_before_run) {
+                lua_session->RequestStop();
+            }
+            auto run_result = lua_session->Run();
+            bool stopped = false;
+            if (TakeSessionLock()) {
+                stopped = stop_requested_;
+                active_lua_session_ = nullptr;
+                GiveSessionLock();
+            }
+            if (stopped) {
+                outcome.completion = AppCompletion::kStopped;
+            } else if (run_result) {
+                outcome.completion = AppCompletion::kExited;
+            } else {
+                outcome.error = run_result.error().code;
+                outcome.detail = run_result.error().detail;
+            }
+        }
+        if (TakeSessionLock()) {
+            session_active_ = false;
+            stop_requested_ = false;
+            GiveSessionLock();
+        }
+        ESP_LOGI(kTag, "PocketLuaSession finished: app=%s", outcome.app_id.data());
+        return outcome;
+    }
+
     auto session_result = AppSession::Create(devices_, background_executor_, app.source, effective_locale_.data(),
                                              launch_arguments, log_sink_);
     if (!session_result) {
@@ -229,6 +297,8 @@ bool AppRuntime::RequestStop() {
     stop_requested_ = true;
     if (active_session_ != nullptr) {
         active_session_->RequestStop();
+    } else if (active_lua_session_ != nullptr) {
+        active_lua_session_->RequestStop();
     }
     GiveSessionLock();
     return true;
@@ -238,12 +308,16 @@ bool AppRuntime::ForceStop() {
     if (!TakeSessionLock()) {
         return false;
     }
-    if (!session_active_ || active_session_ == nullptr) {
+    if (!session_active_ || (active_session_ == nullptr && active_lua_session_ == nullptr)) {
         GiveSessionLock();
         return false;
     }
     stop_requested_ = true;
-    active_session_->ForceStop();
+    if (active_session_ != nullptr) {
+        active_session_->ForceStop();
+    } else if (active_lua_session_ != nullptr) {
+        active_lua_session_->ForceStop();
+    }
     GiveSessionLock();
     return true;
 }
@@ -252,7 +326,8 @@ bool AppRuntime::RequestSuspend(TickType_t timeout) {
     if (!TakeSessionLock()) {
         return false;
     }
-    const bool suspended = active_session_ != nullptr && active_session_->Suspend(timeout);
+    const bool suspended = (active_session_ != nullptr && active_session_->Suspend(timeout)) ||
+                           (active_lua_session_ != nullptr && active_lua_session_->Suspend(timeout));
     GiveSessionLock();
     return suspended;
 }
@@ -261,7 +336,8 @@ bool AppRuntime::RequestResume() {
     if (!TakeSessionLock()) {
         return false;
     }
-    const bool resumed = active_session_ != nullptr && active_session_->Resume();
+    const bool resumed = (active_session_ != nullptr && active_session_->Resume()) ||
+                         (active_lua_session_ != nullptr && active_lua_session_->Resume());
     GiveSessionLock();
     return resumed;
 }

@@ -23,6 +23,7 @@ typedef enum micropixel_bundle_section_kind {
     MICROPIXEL_BUNDLE_SECTION_ASSET = 2,
     MICROPIXEL_BUNDLE_SECTION_APP_METADATA = 3,
     MICROPIXEL_BUNDLE_SECTION_FONT = 4,
+    MICROPIXEL_BUNDLE_SECTION_LUA_CCLP = 5,
 } micropixel_bundle_section_kind_t;
 
 typedef enum micropixel_bundle_section_format {
@@ -37,7 +38,15 @@ typedef enum micropixel_bundle_section_format {
     MICROPIXEL_BUNDLE_FORMAT_OGG_OPUS = 9,
     MICROPIXEL_BUNDLE_FORMAT_RAW_RGB565 = 10,
     MICROPIXEL_BUNDLE_FORMAT_STATIC_TTF = 11,
+    MICROPIXEL_BUNDLE_FORMAT_LUA_CCLP = 12,
 } micropixel_bundle_section_format_t;
+
+typedef enum micropixel_bundle_lua_surface_flag {
+    MICROPIXEL_BUNDLE_LUA_SURFACE_SQUARE = 0,
+    MICROPIXEL_BUNDLE_LUA_SURFACE_LANDSCAPE = 1,
+    MICROPIXEL_BUNDLE_LUA_SURFACE_PORTRAIT = 2,
+    MICROPIXEL_BUNDLE_LUA_SURFACE_MASK = 3U,
+} micropixel_bundle_lua_surface_flag_t;
 
 typedef enum micropixel_bundle_package_type {
     MICROPIXEL_BUNDLE_PACKAGE_APP = 1,

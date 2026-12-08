@@ -62,6 +62,7 @@ std::expected<void, AppStoreError> PreflightAotTarget(const micropixel_bundle_so
     }
 
     uint32_t aot_sections = 0U;
+    uint32_t lua_sections = 0U;
     uint32_t aot_target_mask = MICROPIXEL_BUNDLE_AOT_TARGET_MASK_NONE;
     for (uint32_t index = 0U; index < header.section_count; ++index) {
         micropixel_bundle_section_t section{};
@@ -71,12 +72,14 @@ std::expected<void, AppStoreError> PreflightAotTarget(const micropixel_bundle_so
         if (section.kind == MICROPIXEL_BUNDLE_SECTION_AOT) {
             ++aot_sections;
             aot_target_mask = section.reserved0;
+        } else if (section.kind == MICROPIXEL_BUNDLE_SECTION_LUA_CCLP) {
+            ++lua_sections;
         }
     }
     const bool known_target = aot_target_mask == MICROPIXEL_BUNDLE_AOT_TARGET_MASK_NONE ||
                               aot_target_mask == MICROPIXEL_BUNDLE_AOT_TARGET_MASK_RISCV32_ILP32F ||
                               aot_target_mask == MICROPIXEL_BUNDLE_AOT_TARGET_MASK_XTENSA_ESP32S3;
-    if (aot_sections > 1U || !known_target) {
+    if (aot_sections + lua_sections > 1U || !known_target) {
         return std::unexpected(AppStoreError::kInvalidPackage);
     }
     if (aot_sections == 1U &&

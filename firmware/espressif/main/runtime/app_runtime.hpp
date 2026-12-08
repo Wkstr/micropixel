@@ -22,6 +22,7 @@ class BackgroundExecutor;
 namespace micropixel::runtime {
 
 class GuestLogSink;
+class PocketLuaSession;
 
 enum class AppRuntimeError {
     kRuntimeInitialization,
@@ -80,6 +81,7 @@ class AppRuntime final {
     WamrRuntime wamr_;
     SemaphoreHandle_t session_mutex_{};
     AppSession* active_session_{};
+    PocketLuaSession* active_lua_session_{};
     std::array<char, MICROPIXEL_LOCALE_TAG_MAX_BYTES + 1U> effective_locale_{};
     bool session_active_{};
     bool stop_requested_{};

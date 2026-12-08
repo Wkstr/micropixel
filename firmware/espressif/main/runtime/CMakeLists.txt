@@ -20,6 +20,7 @@ list(APPEND micropixel_sources
     "runtime/graphics/raster_kernels.cpp"
     "runtime/guest_context.cpp"
     "runtime/key_event_bridge.cpp"
+    "runtime/lua/pocket_lua_session.cpp"
     "runtime/memory/guest_psram.cpp"
     "runtime/resources/bitmap_decoder.cpp"
     "runtime/resources/bitmap_store.cpp"
@@ -39,5 +40,5 @@ list(APPEND micropixel_sources
 )
 list(APPEND micropixel_requires
     esp_new_jpeg esp_partition esp_psram esp_timer esphome__micro-opus espressif__libpng
-    heap mbedtls nvs_flash spi_flash wasm-micro-runtime
+    heap mbedtls nvs_flash pocket_lua_runtime pocket_sdk spi_flash wasm-micro-runtime
 )

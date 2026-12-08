@@ -1,0 +1,9 @@
+idf_component_register(
+  SRCS
+  "src/lua_sdk.c"
+  INCLUDE_DIRS
+  "include"
+  PRIV_INCLUDE_DIRS
+  "src"
+  REQUIRES
+  pocket_lua_runtime)
