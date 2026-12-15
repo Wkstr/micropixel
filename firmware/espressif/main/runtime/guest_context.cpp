@@ -21,7 +21,7 @@ constexpr char kTag[] = "micropixel_guest";
 GuestContext::GuestContext(const micropixel_aot_package_t& package, device::DeviceServices& devices,
                            work::BackgroundExecutor& background_executor, std::string_view effective_locale,
                            const micropixel_system_launch_arguments_response_t& launch_arguments,
-                           GuestLogSink* log_sink)
+                           GuestLogSink* log_sink, AppStore* app_store)
     : devices_(devices),
       log_sink_(log_sink),
       clock_origin_us_(esp_timer_get_time()),
@@ -40,6 +40,7 @@ GuestContext::GuestContext(const micropixel_aot_package_t& package, device::Devi
       raster_(false),
 #endif
       storage_(package),
+      camera_album_(app_store),
       touch_events_(events_, devices_.input(), clock_origin_us_),
       key_events_(events_, devices_.input(), clock_origin_us_),
       timer_endpoint_(*this),
