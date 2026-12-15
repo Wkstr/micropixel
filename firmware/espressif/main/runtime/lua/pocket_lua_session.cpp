@@ -523,8 +523,14 @@ void LayoutCcuiNode(CcuiTree& tree, uint16_t idx, int32_t x, int32_t y, int32_t 
     }
 }
 
+struct BlobResolver final {
+    const void* context{};
+    bool (*lookup)(const void* context, uint32_t handle, const uint8_t** data_out, uint32_t* size_out,
+                   uint8_t* kind_out, uint16_t* w_out, uint16_t* h_out){};
+};
+
 void PaintCcuiNode(const CcuiTree& tree, uint16_t idx, Rgb565Canvas& canvas, device::GraphicsService& gfx,
-                   size_t depth, uint16_t font_boost) {
+                   const BlobResolver& blobs, size_t depth, uint16_t font_boost) {
     if (idx >= tree.count || depth > kCcuiMaxDepth) return;
     const CcuiNode& n = tree.nodes[idx];
     const device::TextTarget target{
@@ -616,22 +622,80 @@ void PaintCcuiNode(const CcuiTree& tree, uint16_t idx, Rgb565Canvas& canvas, dev
                     }
                 }
             } else if (ckind == kCanvasFrame) {
-                // External blob frames reserved for future JPEG/PNG blob decode hook
+                int16_t x = 0, y = 0;
+                uint32_t handle = 0U;
+                const uint8_t* bdata = nullptr;
+                uint32_t bsize = 0U;
+                uint8_t bkind = 0U;
+                uint16_t bw = 0U, bh = 0U;
+                if (clen == 8U && sub.I16(x) && sub.I16(y) && blobs.lookup != nullptr) {
+                    handle = ReadU32(cdata + 4U);
+                    if (blobs.lookup(blobs.context, handle, &bdata, &bsize, &bkind, &bw, &bh) && bdata != nullptr &&
+                        bw > 0U && bh > 0U && (bkind == 1U || bkind == 4U)) {
+                        const size_t rgb_bytes = static_cast<size_t>(bw) * bh * 2U;
+                        const bool has_alpha = (bkind == 4U) && (bsize >= rgb_bytes + static_cast<size_t>(bw) * bh);
+                        if (bsize >= rgb_bytes) {
+                            const int32_t dst_x0 = n.rx + x;
+                            const int32_t dst_y0 = n.ry + y;
+                            const int32_t clip_x0 = std::max<int32_t>(0, dst_x0);
+                            const int32_t clip_y0 = std::max<int32_t>(0, dst_y0);
+                            const int32_t clip_x1 =
+                                std::min<int32_t>(static_cast<int32_t>(canvas.width), dst_x0 + static_cast<int32_t>(bw));
+                            const int32_t clip_y1 = std::min<int32_t>(static_cast<int32_t>(canvas.height),
+                                                                      dst_y0 + static_cast<int32_t>(bh));
+                            if (clip_x1 > clip_x0 && clip_y1 > clip_y0) {
+                                const uint32_t copy_w = static_cast<uint32_t>(clip_x1 - clip_x0);
+                                const uint32_t src_x0 = static_cast<uint32_t>(clip_x0 - dst_x0);
+                                const uint8_t* alpha_plane = has_alpha ? (bdata + rgb_bytes) : nullptr;
+                                for (int32_t dy = clip_y0; dy < clip_y1; ++dy) {
+                                    const uint32_t sy = static_cast<uint32_t>(dy - dst_y0);
+                                    const uint8_t* srow = bdata + (static_cast<size_t>(sy) * bw + src_x0) * 2U;
+                                    uint16_t* drow = canvas.pixels + static_cast<size_t>(dy) * canvas.width + clip_x0;
+                                    if (!has_alpha && !canvas.byte_swapped) {
+                                        std::memcpy(drow, srow, static_cast<size_t>(copy_w) * 2U);
+                                    } else {
+                                        const uint8_t* arow =
+                                            alpha_plane ? (alpha_plane + static_cast<size_t>(sy) * bw + src_x0)
+                                                        : nullptr;
+                                        for (uint32_t dx = 0U; dx < copy_w; ++dx) {
+                                            if (arow && arow[dx] < 128U) continue;
+                                            drow[dx] = ConvertRgb565Order(ReadU16(srow + dx * 2U), canvas.byte_swapped);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         return;
     }
 
     for (uint16_t i = 0; i < n.child_count; ++i) {
-        PaintCcuiNode(tree, n.children[i], canvas, gfx, depth + 1U, font_boost);
+        PaintCcuiNode(tree, n.children[i], canvas, gfx, blobs, depth + 1U, font_boost);
     }
 }
 
-bool IsD1001SupportedCapability(std::string_view cap) {
+bool IsD1001SupportedCapability(std::string_view cap, bool camera_available) {
+    if (cap == "camera.capture@1") {
+        return camera_available;
+    }
     return cap == "display.surface@1" || cap == "network.status@1" || cap == "environment@2" ||
            cap == "power.status@1" || cap == "clock@1" || cap == "storage.kv@1" || cap == "imu.sample@1" ||
            cap == "audio.playback@1" || cap == "rtc.time@1" || cap == "device.status@1" ||
-           cap == "input.gestures@1" || cap == "device.capabilities@1";
+           cap == "input.gestures@1" || cap == "device.capabilities@1" || cap == "data.blob@1";
+}
+
+constexpr size_t kBlobInfoBytes = 13U;
+
+void EncodeBlobInfo(uint8_t out[kBlobInfoBytes], uint32_t handle, uint32_t size, uint8_t kind, uint16_t first,
+                    uint16_t second) {
+    PutU32(out + 0U, handle);
+    PutU32(out + 4U, size);
+    out[8] = kind;
+    PutU16(out + 9U, first);
+    PutU16(out + 11U, second);
 }
 
 void BuildCcevHeader(uint8_t* out, uint16_t kind, uint32_t correlation, uint32_t payload_len) {
@@ -991,6 +1055,12 @@ std::expected<void, AppSessionFailure> PocketLuaSession::InitializeSurface() {
 }
 
 void PocketLuaSession::Teardown() {
+    if (camera_preview_active_ || camera_preview_suspended_) {
+        devices_.camera().StopPreview();
+        camera_preview_active_ = false;
+        camera_preview_suspended_ = false;
+    }
+    ClearBlobs();
     if (touch_bound_) {
         devices_.input().UnbindTouchSink(this);
         touch_bound_ = false;
@@ -1100,6 +1170,24 @@ void PocketLuaSession::RenderCcuiAndPresent(const uint8_t* ccui_bytes, size_t cc
 
     const bool has_d1001_chrome = phys_width_ >= 640U && phys_height_ >= 960U;
 
+    const BlobResolver blob_resolver{
+        .context = this,
+        .lookup = [](const void* context, uint32_t handle, const uint8_t** data_out, uint32_t* size_out,
+                     uint8_t* kind_out, uint16_t* w_out, uint16_t* h_out) -> bool {
+            const auto* self = static_cast<const PocketLuaSession*>(context);
+            const BlobSlot* slot = self ? self->FindBlob(handle) : nullptr;
+            if (slot == nullptr || slot->data == nullptr) {
+                return false;
+            }
+            *data_out = slot->data;
+            *size_out = slot->size;
+            *kind_out = slot->kind;
+            *w_out = slot->first;
+            *h_out = slot->second;
+            return true;
+        },
+    };
+
     if (!compat_centered_) {
         const uint16_t font_boost = has_d1001_chrome ? 6U : 0U;
         const int32_t safe_top = has_d1001_chrome ? 64 : 0;
@@ -1110,7 +1198,7 @@ void PocketLuaSession::RenderCcuiAndPresent(const uint8_t* ccui_bytes, size_t cc
 
         Rgb565Canvas canvas{reinterpret_cast<uint16_t*>(frame_buf), phys_width_, phys_height_, byte_swapped_};
         canvas.Clear(EncodeRgb565(13, 17, 23, byte_swapped_));
-        PaintCcuiNode(*tree, root_idx, canvas, devices_.graphics(), 0U, font_boost);
+        PaintCcuiNode(*tree, root_idx, canvas, devices_.graphics(), blob_resolver, 0U, font_boost);
 
         if (has_d1001_chrome) {
             DrawUiButton(canvas, devices_.graphics(), kFullModeBtn, EncodeRgb565(26, 36, 52, byte_swapped_),
@@ -1124,7 +1212,7 @@ void PocketLuaSession::RenderCcuiAndPresent(const uint8_t* ccui_bytes, size_t cc
         Rgb565Canvas lcanvas{reinterpret_cast<uint16_t*>(logical_pixels_), logical_width_, logical_height_,
                              byte_swapped_};
         lcanvas.Clear(EncodeRgb565(13, 17, 23, byte_swapped_));
-        PaintCcuiNode(*tree, root_idx, lcanvas, devices_.graphics(), 0U, 0U);
+        PaintCcuiNode(*tree, root_idx, lcanvas, devices_.graphics(), blob_resolver, 0U, 0U);
 
         Rgb565Canvas outer{reinterpret_cast<uint16_t*>(frame_buf), phys_width_, phys_height_, byte_swapped_};
         outer.Clear(EncodeRgb565(8, 11, 16, byte_swapped_));
@@ -1416,12 +1504,295 @@ void PocketLuaSession::EncodeImuSample(uint8_t out[28]) {
     PutU16(out + 26, 0U);
 }
 
+PocketLuaSession::BlobSlot* PocketLuaSession::FindBlob(uint32_t handle) {
+    if (handle == 0U) return nullptr;
+    for (auto& slot : blobs_) {
+        if (slot.handle == handle && slot.data != nullptr) return &slot;
+    }
+    return nullptr;
+}
+
+const PocketLuaSession::BlobSlot* PocketLuaSession::FindBlob(uint32_t handle) const {
+    if (handle == 0U) return nullptr;
+    for (const auto& slot : blobs_) {
+        if (slot.handle == handle && slot.data != nullptr) return &slot;
+    }
+    return nullptr;
+}
+
+PocketLuaSession::BlobSlot* PocketLuaSession::AllocateBlob(uint8_t kind, uint16_t first, uint16_t second,
+                                                           uint8_t* owned_psram_data, uint32_t size) {
+    if (owned_psram_data == nullptr || size == 0U || size > kMaxBlobBytes || blob_bytes_used_ + size > kMaxBlobBytes) {
+        heap_caps_free(owned_psram_data);
+        return nullptr;
+    }
+    for (auto& slot : blobs_) {
+        if (slot.handle == 0U) {
+            slot.handle = next_blob_handle_++;
+            if (next_blob_handle_ == 0U) next_blob_handle_ = 1U;
+            slot.size = size;
+            slot.kind = kind;
+            slot.first = first;
+            slot.second = second;
+            slot.data = owned_psram_data;
+            blob_bytes_used_ += size;
+            return &slot;
+        }
+    }
+    heap_caps_free(owned_psram_data);
+    return nullptr;
+}
+
+bool PocketLuaSession::ReleaseBlob(uint32_t handle) {
+    BlobSlot* slot = FindBlob(handle);
+    if (slot == nullptr) return false;
+    blob_bytes_used_ = blob_bytes_used_ >= slot->size ? (blob_bytes_used_ - slot->size) : 0U;
+    heap_caps_free(slot->data);
+    *slot = {};
+    return true;
+}
+
+void PocketLuaSession::ClearBlobs() {
+    for (auto& slot : blobs_) {
+        heap_caps_free(slot.data);
+        slot = {};
+    }
+    blob_bytes_used_ = 0U;
+}
+
+int32_t PocketLuaSession::HandleCameraCapCall(const char* cap, uint16_t method, const uint8_t* body, size_t body_len,
+                                              uint32_t correlation) {
+    auto& cam = devices_.camera();
+    if (method == 1U) {
+        const uint8_t avail[4] = {static_cast<uint8_t>(cam.Available() ? 1U : 0U), 0U, 0U, 0U};
+        QueueCapResponse(correlation, cap, method, 0, avail, sizeof(avail));
+        return static_cast<int32_t>(correlation);
+    }
+    if (!cam.Available()) {
+        QueueCapResponse(correlation, cap, method, -3, nullptr, 0U);
+        return static_cast<int32_t>(correlation);
+    }
+    if (method == 4U) {
+        if (body_len != 0U) {
+            QueueCapResponse(correlation, cap, method, -1, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        auto res = cam.StartPreview(480U, 480U);
+        if (res) {
+            camera_preview_active_ = true;
+            camera_preview_suspended_ = false;
+            QueueCapResponse(correlation, cap, method, 0, nullptr, 0U);
+        } else {
+            QueueCapResponse(correlation, cap, method, -4, nullptr, 0U);
+        }
+        return static_cast<int32_t>(correlation);
+    }
+    if (method == 5U) {
+        if (body_len != 2U) {
+            QueueCapResponse(correlation, cap, method, -1, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        const uint16_t timeout_ms = ReadU16(body);
+        if (timeout_ms == 0U || timeout_ms > 500U || !camera_preview_active_) {
+            QueueCapResponse(correlation, cap, method, -2, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        constexpr uint32_t kFrameBytes = 480U * 480U * 2U;
+        auto* frame_buf = static_cast<uint8_t*>(heap_caps_malloc(kFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (frame_buf == nullptr) {
+            QueueCapResponse(correlation, cap, method, -4, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        uint16_t out_w = 0U, out_h = 0U;
+        auto res = cam.CapturePreviewRgb565(frame_buf, kFrameBytes, out_w, out_h, timeout_ms);
+        if (!res || out_w == 0U || out_h == 0U) {
+            heap_caps_free(frame_buf);
+            const int32_t err = (!res && res.error().status == MICROPIXEL_STATUS_TIMEOUT) ? -0x107 : -2;
+            QueueCapResponse(correlation, cap, method, err, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        const uint32_t used_bytes = static_cast<uint32_t>(out_w) * out_h * 2U;
+        BlobSlot* slot = AllocateBlob(1U, out_w, out_h, frame_buf, used_bytes);
+        if (slot == nullptr) {
+            QueueCapResponse(correlation, cap, method, -4, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        uint8_t info[kBlobInfoBytes]{};
+        EncodeBlobInfo(info, slot->handle, slot->size, slot->kind, slot->first, slot->second);
+        QueueCapResponse(correlation, cap, method, 0, info, sizeof(info));
+        return static_cast<int32_t>(correlation);
+    }
+    if (method == 6U) {
+        if (camera_preview_active_ || camera_preview_suspended_) {
+            cam.StopPreview();
+            camera_preview_active_ = false;
+            camera_preview_suspended_ = false;
+        }
+        QueueCapResponse(correlation, cap, method, 0, nullptr, 0U);
+        return static_cast<int32_t>(correlation);
+    }
+    if (method == 2U || method == 3U) {
+        if (body_len != (method == 2U ? 4U : 5U)) {
+            QueueCapResponse(correlation, cap, method, -1, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        const uint32_t timeout_ms = ReadU32(body);
+        const uint8_t mode = method == 2U ? 0U : body[4];
+        if (timeout_ms < 250U || timeout_ms > 3000U || mode > 2U) {
+            QueueCapResponse(correlation, cap, method, -1, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        static constexpr uint16_t kModeDims[3][2] = {{1280U, 720U}, {640U, 480U}, {480U, 640U}};
+        const uint16_t req_w = kModeDims[mode][0];
+        const uint16_t req_h = kModeDims[mode][1];
+        auto jpeg = cam.CaptureJpeg(req_w, req_h, 85U, timeout_ms);
+        if (!jpeg || jpeg->empty()) {
+            const int32_t err = (!jpeg && jpeg.error().status == MICROPIXEL_STATUS_TIMEOUT) ? -0x107 : -2;
+            QueueCapResponse(correlation, cap, method, err, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        char media_id[32]{};
+        const int id_len = std::snprintf(media_id, sizeof(media_id), "cam_%04lu.jpg",
+                                         static_cast<unsigned long>(++camera_capture_seq_));
+        uint8_t out[48]{};
+        PutU32(out + 0U, static_cast<uint32_t>(jpeg->size()));
+        PutU32(out + 4U, jpeg->width());
+        PutU32(out + 8U, jpeg->height());
+        out[12] = static_cast<uint8_t>(id_len);
+        out[13] = 1U;  // image/jpeg
+        PutU16(out + 14U, 0U);
+        std::memcpy(out + 16U, media_id, static_cast<size_t>(id_len));
+        QueueCapResponse(correlation, cap, method, 0, out, 16U + static_cast<size_t>(id_len));
+        return static_cast<int32_t>(correlation);
+    }
+    QueueCapResponse(correlation, cap, method, -3, nullptr, 0U);
+    return static_cast<int32_t>(correlation);
+}
+
+int32_t PocketLuaSession::HandleBlobCapCall(const char* cap, uint16_t method, const uint8_t* body, size_t body_len,
+                                            uint32_t correlation) {
+    if (method == 1U && body_len == 4U) {
+        const BlobSlot* slot = FindBlob(ReadU32(body));
+        if (slot == nullptr) {
+            QueueCapResponse(correlation, cap, method, -2, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        uint8_t info[kBlobInfoBytes]{};
+        EncodeBlobInfo(info, slot->handle, slot->size, slot->kind, slot->first, slot->second);
+        QueueCapResponse(correlation, cap, method, 0, info, sizeof(info));
+        return static_cast<int32_t>(correlation);
+    }
+    if (method == 2U && body_len == 8U) {
+        const BlobSlot* slot = FindBlob(ReadU32(body));
+        const uint32_t offset = ReadU32(body + 4U);
+        if (slot == nullptr || offset >= slot->size) {
+            QueueCapResponse(correlation, cap, method, -2, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        const size_t chunk = std::min<size_t>(512U, slot->size - offset);
+        QueueCapResponse(correlation, cap, method, 0, slot->data + offset, chunk);
+        return static_cast<int32_t>(correlation);
+    }
+    if (method == 3U && body_len == 4U) {
+        (void)ReleaseBlob(ReadU32(body));
+        QueueCapResponse(correlation, cap, method, 0, nullptr, 0U);
+        return static_cast<int32_t>(correlation);
+    }
+    if ((method == 7U || method == 8U || method == 12U) && body_len == 12U) {
+        const BlobSlot* src = FindBlob(ReadU32(body));
+        const uint16_t x = ReadU16(body + 4U);
+        const uint16_t y = ReadU16(body + 6U);
+        const uint16_t w = ReadU16(body + 8U);
+        const uint16_t h = ReadU16(body + 10U);
+        if (src == nullptr || (src->kind != 1U && src->kind != 4U) || w == 0U || h == 0U || x >= src->first ||
+            y >= src->second || w > src->first - x || h > src->second - y || w > 480U || h > 480U) {
+            QueueCapResponse(correlation, cap, method, -1, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        if (method == 12U) {
+            constexpr uint32_t kGrid = 8U;
+            if (w < kGrid || h < kGrid) {
+                QueueCapResponse(correlation, cap, method, -1, nullptr, 0U);
+                return static_cast<int32_t>(correlation);
+            }
+            uint8_t grid[kGrid * kGrid]{};
+            for (uint32_t gy = 0U; gy < kGrid; ++gy) {
+                const uint32_t sy = y + (2U * gy + 1U) * h / (2U * kGrid);
+                const uint8_t* row = src->data + static_cast<size_t>(sy) * src->first * 2U;
+                for (uint32_t gx = 0U; gx < kGrid; ++gx) {
+                    const uint32_t sx = x + (2U * gx + 1U) * w / (2U * kGrid);
+                    const uint16_t pix = ReadU16(row + sx * 2U);
+                    const uint32_t r = (((pix >> 11U) & 0x1fU) * 255U) / 31U;
+                    const uint32_t g = (((pix >> 5U) & 0x3fU) * 255U) / 63U;
+                    const uint32_t b = ((pix & 0x1fU) * 255U) / 31U;
+                    grid[gy * kGrid + gx] = static_cast<uint8_t>((r * 77U + g * 150U + b * 29U) >> 8U);
+                }
+            }
+            QueueCapResponse(correlation, cap, method, 0, grid, sizeof(grid));
+            return static_cast<int32_t>(correlation);
+        }
+        if (method == 8U) {
+            constexpr uint32_t kSamples = 24U;
+            const uint32_t dx = (w + kSamples - 1U) / kSamples;
+            const uint32_t dy = (h + kSamples - 1U) / kSamples;
+            uint32_t sum_r = 0U, sum_g = 0U, sum_b = 0U, count = 0U;
+            for (uint32_t j = 0U; j < h; j += dy) {
+                const uint8_t* row = src->data + (static_cast<size_t>(y + j) * src->first + x) * 2U;
+                for (uint32_t i = 0U; i < w; i += dx) {
+                    const uint16_t pix = ReadU16(row + i * 2U);
+                    sum_r += (((pix >> 11U) & 0x1fU) * 255U) / 31U;
+                    sum_g += (((pix >> 5U) & 0x3fU) * 255U) / 63U;
+                    sum_b += ((pix & 0x1fU) * 255U) / 31U;
+                    ++count;
+                }
+            }
+            const uint8_t rgb[3] = {
+                static_cast<uint8_t>(count ? sum_r / count : 0U),
+                static_cast<uint8_t>(count ? sum_g / count : 0U),
+                static_cast<uint8_t>(count ? sum_b / count : 0U),
+            };
+            QueueCapResponse(correlation, cap, method, 0, rgb, sizeof(rgb));
+            return static_cast<int32_t>(correlation);
+        }
+        // method == 7U: crop RGB565
+        const uint32_t crop_bytes = static_cast<uint32_t>(w) * h * 2U;
+        auto* dst = static_cast<uint8_t*>(heap_caps_malloc(crop_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (dst == nullptr) {
+            QueueCapResponse(correlation, cap, method, -4, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        const size_t row_bytes = static_cast<size_t>(w) * 2U;
+        for (uint32_t j = 0U; j < h; ++j) {
+            const uint8_t* srow = src->data + (static_cast<size_t>(y + j) * src->first + x) * 2U;
+            std::memcpy(dst + j * row_bytes, srow, row_bytes);
+        }
+        BlobSlot* slot = AllocateBlob(1U, w, h, dst, crop_bytes);
+        if (slot == nullptr) {
+            QueueCapResponse(correlation, cap, method, -4, nullptr, 0U);
+            return static_cast<int32_t>(correlation);
+        }
+        uint8_t info[kBlobInfoBytes]{};
+        EncodeBlobInfo(info, slot->handle, slot->size, slot->kind, slot->first, slot->second);
+        QueueCapResponse(correlation, cap, method, 0, info, sizeof(info));
+        return static_cast<int32_t>(correlation);
+    }
+    QueueCapResponse(correlation, cap, method, -3, nullptr, 0U);
+    return static_cast<int32_t>(correlation);
+}
+
 int32_t PocketLuaSession::HandleCapCall(const char* capability, size_t cap_len, uint16_t method, const uint8_t* body,
                                         size_t body_len, uint32_t correlation) {
     char cap[64]{};
     const size_t copy_len = std::min(cap_len, sizeof(cap) - 1U);
     std::memcpy(cap, capability, copy_len);
     const std::string_view cap_sv(cap, copy_len);
+
+    if (cap_sv == "camera.capture@1") {
+        return HandleCameraCapCall(cap, method, body, body_len, correlation);
+    }
+    if (cap_sv == "data.blob@1") {
+        return HandleBlobCapCall(cap, method, body, body_len, correlation);
+    }
 
     if (cap_sv == "display.surface@1") {
         if (method == 1U) {
@@ -1590,7 +1961,7 @@ int32_t PocketLuaSession::HandleCapCall(const char* capability, size_t cap_len, 
         }
     } else if (cap_sv == "device.capabilities@1" && method == 1U) {
         const std::string_view q(reinterpret_cast<const char*>(body), body_len);
-        const bool sup = IsD1001SupportedCapability(q);
+        const bool sup = IsD1001SupportedCapability(q, devices_.camera().Available());
         uint8_t out[8]{};
         out[0] = sup ? 1U : 0U;
         out[1] = sup ? 1U : 0U;
@@ -1610,7 +1981,8 @@ int32_t PocketLuaSession::HandleCapCall(const char* capability, size_t cap_len, 
         return static_cast<int32_t>(correlation);
     }
 
-    QueueCapResponse(correlation, cap, method, IsD1001SupportedCapability(cap_sv) ? 0 : -3, nullptr, 0U);
+    QueueCapResponse(correlation, cap, method,
+                     IsD1001SupportedCapability(cap_sv, devices_.camera().Available()) ? 0 : -3, nullptr, 0U);
     return static_cast<int32_t>(correlation);
 }
 
@@ -1720,6 +2092,11 @@ std::expected<void, AppSessionFailure> PocketLuaSession::Run() {
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
         if (suspend_requested_.load(std::memory_order_acquire)) {
+            if (camera_preview_active_) {
+                devices_.camera().StopPreview();
+                camera_preview_active_ = false;
+                camera_preview_suspended_ = true;
+            }
             if (touch_bound_) {
                 devices_.input().UnbindTouchSink(this);
                 touch_bound_ = false;
@@ -1734,6 +2111,12 @@ std::expected<void, AppSessionFailure> PocketLuaSession::Run() {
             }
             if (stop_requested_.load(std::memory_order_acquire)) break;
             devices_.graphics().ResumeDirectSurface();
+            if (camera_preview_suspended_) {
+                camera_preview_suspended_ = false;
+                if (devices_.camera().StartPreview(480U, 480U)) {
+                    camera_preview_active_ = true;
+                }
+            }
             // Flush any stale touch events queued before suspend and re-claim the downstream touch sink.
             device::TouchSample stale{};
             while (xQueueReceive(touch_queue_, &stale, 0) == pdTRUE) {}

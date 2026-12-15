@@ -48,6 +48,17 @@ class PocketLuaSession final {
     static constexpr size_t kMaxTimers = 8U;
     static constexpr size_t kMaxPendingResponses = 16U;
     static constexpr uint32_t kSurfaceBuffers = 2U;
+    static constexpr size_t kMaxBlobs = 4U;
+    static constexpr size_t kMaxBlobBytes = 2U * 1024U * 1024U;
+
+    struct BlobSlot final {
+        uint32_t handle{};
+        uint32_t size{};
+        uint8_t kind{};
+        uint16_t first{};
+        uint16_t second{};
+        uint8_t* data{};
+    };
 
     struct TimerSlot final {
         bool active{};
@@ -81,6 +92,16 @@ class PocketLuaSession final {
                                          size_t resp_cap);
     [[nodiscard]] int32_t HandleCapCall(const char* capability, size_t cap_len, uint16_t method,
                                         const uint8_t* body, size_t body_len, uint32_t correlation);
+    [[nodiscard]] int32_t HandleCameraCapCall(const char* cap, uint16_t method, const uint8_t* body, size_t body_len,
+                                              uint32_t correlation);
+    [[nodiscard]] int32_t HandleBlobCapCall(const char* cap, uint16_t method, const uint8_t* body, size_t body_len,
+                                            uint32_t correlation);
+    [[nodiscard]] BlobSlot* FindBlob(uint32_t handle);
+    [[nodiscard]] const BlobSlot* FindBlob(uint32_t handle) const;
+    [[nodiscard]] BlobSlot* AllocateBlob(uint8_t kind, uint16_t first, uint16_t second, uint8_t* owned_psram_data,
+                                         uint32_t size);
+    bool ReleaseBlob(uint32_t handle);
+    void ClearBlobs();
     void QueueCapResponse(uint32_t correlation, const char* capability, uint16_t method, int32_t status,
                           const uint8_t* data, size_t size, bool telemetry = false);
     void DrainPendingResponses();
@@ -151,6 +172,14 @@ class PocketLuaSession final {
     micropixel_device_id_t gyro_dev_{0U};
     uint32_t imu_sub_interval_ms_{0U};
     uint64_t imu_next_sample_ms_{0U};
+
+    // Camera & Blob state (session-scoped PSRAM blobs)
+    BlobSlot blobs_[kMaxBlobs]{};
+    uint32_t next_blob_handle_{1U};
+    size_t blob_bytes_used_{0U};
+    bool camera_preview_active_{false};
+    bool camera_preview_suspended_{false};
+    uint32_t camera_capture_seq_{0U};
 
     // Lifecycle atomics
     std::atomic<bool> stop_requested_{false};
