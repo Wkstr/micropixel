@@ -8,6 +8,7 @@
 #include "platform/adapters/graphics_adapter.hpp"
 #include "platform/audio/es8311_i2s_audio_sink.hpp"
 #include "platform/boards/reterminal-d1001/audio_config.hpp"
+#include "platform/boards/reterminal-d1001/battery_peripheral.hpp"
 #include "platform/boards/reterminal-d1001/board_config.hpp"
 #include "platform/boards/reterminal-d1001/board_hardware.hpp"
 #include "platform/boards/reterminal-d1001/camera_hardware.hpp"
@@ -17,6 +18,8 @@
 #include "platform/boards/reterminal-d1001/power_controller.hpp"
 #include "platform/boards/reterminal-d1001/power_key.hpp"
 #include "platform/boards/reterminal-d1001/presentation.hpp"
+#include "platform/boards/reterminal-d1001/rtc_clock.hpp"
+#include "platform/boards/reterminal-d1001/sd_card.hpp"
 #include "platform/boards/reterminal-d1001/touch_hardware.hpp"
 #include "platform/drivers/sensors/lsm6ds3.hpp"
 #include "platform/lvgl/guest_graphics_operations.hpp"
@@ -64,6 +67,9 @@ class ReTerminalD1001Board final : public Board {
         ESP_RETURN_ON_ERROR(hardware_.Initialize(), kTag, "initialize board hardware failed");
         ESP_RETURN_ON_ERROR(state_.system_i2c_executor.Initialize(), kTag, "start system I2C executor failed");
         ESP_RETURN_ON_ERROR(state_.touch_i2c_executor.Initialize(), kTag, "start touch I2C executor failed");
+        // Seed the system clock from the PCF8563 RTC before the UI and network
+        // come up; periodic write-back keeps it aligned with SNTP afterwards.
+        rtc_clock_.Initialize(hardware_.I2cBus(), state_.system_i2c_executor);
         ESP_RETURN_ON_ERROR(hardware_.ResetPanelAndTouch(), kTag, "reset panel and touch failed");
         if (const esp_err_t cam_pwr = hardware_.PowerOnCamera(); cam_pwr != ESP_OK) {
             ESP_LOGW(kTag, "camera power-on failed: %s", esp_err_to_name(cam_pwr));
@@ -141,6 +147,18 @@ class ReTerminalD1001Board final : public Board {
             ESP_LOGW(kTag, "power key unavailable: %s", esp_err_to_name(key_status));
         }
 
+        // Battery monitoring (BQ27220 fuel gauge on I2C1 0x55 with ADC1_CH2
+        // fallback) is optional: failure leaves the Battery service unavailable
+        // without blocking the rest of the board.
+        const esp_err_t battery_status = battery_.Initialize(hardware_.I2cBus(), state_.system_i2c_executor);
+        if (battery_status != ESP_OK) {
+            ESP_LOGW(kTag, "battery monitor unavailable: %s", esp_err_to_name(battery_status));
+        }
+
+        // microSD on SDMMC slot 0 is optional removable App storage; without a
+        // card at boot, Apps stay in the internal NOR app_store partition.
+        sd_card_.Initialize();
+
         // USB development screenshots take the same path as Remote Control.
         // It also starts the MPX1 local-control transport. Capture, App
         // installation and synthetic touch injection must stay available even
@@ -177,6 +195,12 @@ class ReTerminalD1001Board final : public Board {
         }
         registration.SetSystemUi(system_ui_);
         registration.SetPower(power_);
+        if (battery_status == ESP_OK) {
+            registration.SetBattery(battery_);
+        }
+        if (sd_card_.storage() != nullptr) {
+            registration.SetAppStorage(*sd_card_.storage(), 0U, /*removable=*/true);
+        }
         registration.SetLocalControl(state_.local_control);
         if (audio_status == ESP_OK) {
             registration.SetAudioOutput(audio_output_, audio_output_.SampleRate());
@@ -200,10 +224,12 @@ class ReTerminalD1001Board final : public Board {
                                        "Built-in LSM6DS3TR-C gyroscope") &&
                 registered;
         }
-        ESP_LOGI(kTag, "ready: JD9365 800x1280 RGB565, GSL3670 %s, audio=%s, imu=%s, camera=%s",
+        ESP_LOGI(kTag, "ready: JD9365 800x1280 RGB565, GSL3670 %s, audio=%s, imu=%s, camera=%s, battery=%s, rtc=%s, sd=%s",
                  touch_status == ESP_OK ? "polling" : "off", audio_status == ESP_OK ? "ES8311" : "off",
                  inertial_sensors_.acceleration_available() ? "LSM6DS3TR-C" : "off",
-                 camera_.Available() ? "SC2356" : "off");
+                 camera_.Available() ? "SC2356" : "off",
+                 !battery_.available() ? "off" : (battery_.using_fuel_gauge() ? "BQ27220" : "ADC"),
+                 rtc_clock_.available() ? "PCF8563" : "off", sd_card_.storage() != nullptr ? "SDMMC" : "empty");
         return registered && context.Publish(registration) ? ESP_OK : ESP_ERR_INVALID_STATE;
     }
 
@@ -239,6 +265,9 @@ class ReTerminalD1001Board final : public Board {
                                                                .angular_velocity_timer_name = "d1001_gyro"}};
     reterminal_d1001::D1001PowerController power_;
     reterminal_d1001::D1001PowerKey power_key_;
+    reterminal_d1001::BatteryPeripheral battery_{};
+    reterminal_d1001::RtcClock rtc_clock_{};
+    reterminal_d1001::SdCard sd_card_{};
     reterminal_d1001::D1001CameraController camera_{};
     wifi::EspHostedRadio wifi_radio_{};
     wifi::WifiManager wifi_{wifi_radio_};
