@@ -344,19 +344,12 @@ class GuestContext final {
         return camera_album_.List(response, response_capacity, response_size_out);
     }
     [[nodiscard]] ServiceResult<micropixel_camera_photo_save_response_t> CameraPhotoSave(
-        const micropixel_camera_photo_save_request_t& request, const uint8_t* thumb_data, const uint8_t* jpeg_data) {
-        micropixel_camera_photo_save_response_t out{};
-        const int32_t status = camera_album_.Save(request, thumb_data, jpeg_data, out);
-        if (status != MICROPIXEL_STATUS_OK) {
-            return FailService<micropixel_camera_photo_save_response_t>(status);
-        }
-        return out;
-    }
+        const micropixel_camera_photo_save_request_t& request, const uint8_t* thumb_data, const uint8_t* jpeg_data);
     [[nodiscard]] int32_t CameraPhotoRead(uint32_t photo_id, uint8_t part, uint8_t* response,
                                           uint32_t response_capacity, uint32_t& response_size_out) const {
         return camera_album_.Read(photo_id, part, response, response_capacity, response_size_out);
     }
-    [[nodiscard]] int32_t CameraPhotoDelete(uint32_t photo_id) { return camera_album_.Delete(photo_id); }
+    [[nodiscard]] int32_t CameraPhotoDelete(uint32_t photo_id);
 
    private:
     static bool ResolveTextureForGraphics(void* context, micropixel_texture_handle_t texture_handle,

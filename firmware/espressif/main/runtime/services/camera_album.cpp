@@ -85,15 +85,16 @@ bool LoadAlbumIndex(BundleStore& store, AlbumIndex& out) {
         .reserved = 0U,
     };
 
-    if (store.Mount() != BUNDLEFS_OK) {
-        return false;
-    }
+    // Rely on BundleStore::Open()'s internal EnsureMountedLocked() instead of
+    // calling Mount() unconditionally, which re-scans the entire SD catalog and
+    // allocates ~2 MiB of temporary PSRAM on every call.
     bundlefs_file_t file{};
     const bundlefs_error_t open_err = store.Open(kCameraAlbumFile.data(), file);
     if (open_err == BUNDLEFS_ERR_NOT_FOUND) {
         return true;
     }
     if (open_err != BUNDLEFS_OK) {
+        ESP_LOGE(kTag, "Open(%s) failed: %d", kCameraAlbumFile.data(), static_cast<int>(open_err));
         return false;
     }
 
@@ -242,6 +243,9 @@ int32_t CameraAlbum::Save(const micropixel_camera_photo_save_request_t& request,
     auto index = AllocObject<AlbumIndex>();
     auto scratch = AllocBytes(kCopyChunkBytes);
     if (!index || !scratch) {
+        ESP_LOGE(kTag, "Save OOM (spiram free=%u largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
         return MICROPIXEL_STATUS_RESOURCE_EXHAUSTED;
     }
 
@@ -380,6 +384,9 @@ int32_t CameraAlbum::Delete(uint32_t photo_id) {
     auto index = AllocObject<AlbumIndex>();
     auto scratch = AllocBytes(kCopyChunkBytes);
     if (!index || !scratch) {
+        ESP_LOGE(kTag, "Save OOM (spiram free=%u largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
         return MICROPIXEL_STATUS_RESOURCE_EXHAUSTED;
     }
 
