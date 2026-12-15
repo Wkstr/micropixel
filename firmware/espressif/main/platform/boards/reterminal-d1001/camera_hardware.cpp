@@ -160,6 +160,14 @@ bool IRAM_ATTR D1001CameraController::OnGetNewTrans(esp_cam_ctlr_handle_t, esp_c
         }
     }
     if (chosen < 0) {
+        for (int i = 0; i < static_cast<int>(kCsiBufferCount); ++i) {
+            if (i != self->locked_idx_ && self->csi_buffers_[i] != nullptr) {
+                chosen = i;
+                break;
+            }
+        }
+    }
+    if (chosen < 0) {
         chosen = 0;
     }
     self->writing_idx_ = chosen;
@@ -312,6 +320,10 @@ esp_err_t D1001CameraController::EnsurePpaScratchLocked(size_t required_bytes) {
     ppa_scratch_ = static_cast<uint8_t*>(
         heap_caps_aligned_alloc(cache_align_, aligned_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA));
     if (ppa_scratch_ == nullptr) {
+        ESP_LOGE(kTag, "PPA scratch alloc %u bytes failed (spiram free=%u largest=%u)",
+                 static_cast<unsigned>(aligned_bytes),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
         return ESP_ERR_NO_MEM;
     }
     std::memset(ppa_scratch_, 0, aligned_bytes);
@@ -325,6 +337,38 @@ esp_err_t D1001CameraController::StartPipelineLocked() {
     }
     if (!available_) {
         return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    // DW-GDMA channels share one private interrupt group ("dw_gdma0") bound on
+    // Core 0 during MIPI-DSI display init. When a Guest task running on Core 1
+    // starts the camera, dispatch pipeline creation synchronously onto Core 0 so
+    // esp_intr_alloc_info joins the existing Core 0 group instead of returning
+    // ESP_ERR_INVALID_STATE.
+    if (xPortGetCoreID() != 0) {
+        struct Core0StartArgs {
+            D1001CameraController* self;
+            esp_err_t err;
+            SemaphoreHandle_t done;
+        };
+        SemaphoreHandle_t done = xSemaphoreCreateBinary();
+        if (done == nullptr) {
+            return ESP_ERR_NO_MEM;
+        }
+        Core0StartArgs args{this, ESP_FAIL, done};
+        auto entry = [](void* param) {
+            auto* a = static_cast<Core0StartArgs*>(param);
+            a->err = a->self->StartPipelineLocked();
+            xSemaphoreGive(a->done);
+            vTaskDelete(nullptr);
+        };
+        const BaseType_t created = xTaskCreatePinnedToCore(entry, "d1001_cam_init", 6144, &args, 5, nullptr, 0);
+        if (created != pdPASS) {
+            vSemaphoreDelete(done);
+            return ESP_ERR_NO_MEM;
+        }
+        xSemaphoreTake(done, portMAX_DELAY);
+        vSemaphoreDelete(done);
+        return args.err;
     }
 
     // Reset AE/AWB and triple-buffer state.

@@ -44,7 +44,7 @@ class D1001CameraController final : public device::Camera {
                                       uint32_t timeout_ms, device::CameraJpegBuffer& jpeg_out) override;
 
    private:
-    static constexpr size_t kCsiBufferCount = 3U;
+    static constexpr size_t kCsiBufferCount = 2U;
 
     static bool IRAM_ATTR OnGetNewTrans(esp_cam_ctlr_handle_t handle, esp_cam_ctlr_trans_t* trans, void* user_data);
     static bool IRAM_ATTR OnTransFinished(esp_cam_ctlr_handle_t handle, esp_cam_ctlr_trans_t* trans, void* user_data);
